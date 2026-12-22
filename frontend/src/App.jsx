@@ -59,6 +59,227 @@ function UsageDetail({ usage, onClose }) {
   </div>;
 }
 
+
+const benchmarkModes = [
+  { id: "compare", label: "原生 vs 中转同屏对比" },
+  { id: "relay", label: "仅测中转通道" },
+  { id: "native", label: "仅测原生登录" },
+];
+
+const reasoningEfforts = [
+  { id: "", label: "默认（不指定）" },
+  { id: "low", label: "low" },
+  { id: "medium", label: "medium" },
+  { id: "high", label: "high" },
+  { id: "xhigh", label: "xhigh" },
+];
+
+function ratingClass(rating) {
+  if (rating === "满血") return "full";
+  if (rating === "疑似降智") return "suspected";
+  return "anomaly";
+}
+
+function BenchmarkChannelCard({ channel }) {
+  if (!channel) return null;
+  const modelsText = (channel.returnedModels || []).length ? channel.returnedModels.join(", ") : "—";
+  return <div className="bench-card">
+    <div className="bench-card-head">
+      <div>
+        <strong>{channel.label}</strong>
+        <span>请求：{channel.requestedModel}{channel.reasoningEffort ? " · " + channel.reasoningEffort : ""}</span>
+      </div>
+      <span className={"bench-badge " + ratingClass(channel.rating)}>{channel.rating || "未知"}</span>
+    </div>
+    <div className="bench-score-row">
+      <div className="bench-score"><strong>{channel.score}</strong><span>分（{channel.passedCount}/{channel.totalCount} 通过）</span></div>
+      <p className="bench-rating-reason">{channel.ratingReason}</p>
+    </div>
+    <div className="bench-metrics">
+      <div><span>返回模型</span><strong className={channel.modelMismatch ? "warn" : ""} title={modelsText}>{modelsText}</strong></div>
+      <div><span>平均思考 Token</span><strong>{channel.hasReasoningTokens ? channel.avgReasoningTokens : "未返回"}</strong></div>
+      <div><span>平均首字延迟</span><strong>{channel.avgTtftMs ? channel.avgTtftMs + " ms" : "—"}</strong></div>
+      <div><span>平均总耗时</span><strong>{channel.avgTotalMs ? channel.avgTotalMs + " ms" : "—"}</strong></div>
+    </div>
+    {channel.error && <div className="bench-channel-error">{channel.error}</div>}
+    {(channel.questions || []).length > 0 && <div className="bench-q-list">
+      {channel.questions.map((item) => <div key={item.id} className={"bench-q-item " + (item.error ? "err" : item.passed ? "pass" : "fail")}>
+        <div className="bench-q-head">
+          <span className="bench-q-title">{item.title}</span>
+          <span className="bench-q-cat">{item.category}</span>
+          <span className={"bench-q-tag " + (item.error ? "err" : item.passed ? "pass" : "fail")}>{item.error ? "失败" : item.passed ? "通过" : "未通过"}</span>
+        </div>
+        <div className="bench-q-meta">
+          <span>模型：{item.returnedModel || "—"}{item.modelMismatch ? "（不一致）" : ""}</span>
+          <span>思考：{item.hasReasoningTokens ? item.reasoningTokens + " tok" : "未返回"}</span>
+          <span>首字：{item.ttftMs ? item.ttftMs + "ms" : "—"}</span>
+          <span>总耗时：{item.totalMs ? item.totalMs + "ms" : "—"}</span>
+        </div>
+        <div className="bench-q-detail">
+          {item.error
+            ? <span className="bench-q-err-text">{item.error}</span>
+            : <><span>预期：<code>{item.expected}</code> · 实际：<code>{item.actual || "(空)"}</code></span><small>{item.reason}</small></>}
+        </div>
+      </div>)}
+    </div>}
+  </div>;
+}
+
+function BenchmarkModal({ initialModel, onClose }) {
+  const [info, setInfo] = useState(null);
+  const [loadingInfo, setLoadingInfo] = useState(true);
+  const [mode, setMode] = useState("compare");
+  const [depth, setDepth] = useState("quick");
+  const [selectedModel, setSelectedModel] = useState(initialModel && initialModel !== autoModel ? initialModel : "");
+  const [effort, setEffort] = useState("");
+  const [running, setRunning] = useState(false);
+  const [progress, setProgress] = useState({ completed: 0, total: 0, message: "" });
+  const [result, setResult] = useState(null);
+  const [errMsg, setErrMsg] = useState("");
+
+  async function refreshStatus() {
+    const app = backend();
+    if (!app) {
+      setLoadingInfo(false);
+      return;
+    }
+    setLoadingInfo(true);
+    try {
+      const data = await app.GetBenchmarkStatus();
+      setInfo(data);
+      setSelectedModel((prev) => prev || data?.models?.[0] || "");
+    } catch (error) {
+      setErrMsg(error?.message || String(error));
+    } finally {
+      setLoadingInfo(false);
+    }
+  }
+
+  useEffect(() => {
+    void refreshStatus();
+    const unsub = window.runtime?.EventsOn?.("bridge:benchmark", (p) => {
+      if (!p) return;
+      setProgress({ completed: p.completed || 0, total: p.total || 0, message: p.message || "" });
+      if (p.running === false) setRunning(false);
+    });
+    return () => { unsub?.(); };
+  }, []);
+
+  async function startTest() {
+    const app = backend();
+    if (!app) return setErrMsg("客户端服务尚未启动");
+    const targetModel = selectedModel.trim();
+    if (!targetModel) return setErrMsg("请先选择或输入要测试的模型名称");
+    setErrMsg("");
+    setResult(null);
+    setRunning(true);
+    setProgress({ completed: 0, total: 0, message: "正在初始化测试…" });
+    try {
+      const res = await app.RunBenchmark({
+        mode,
+        depth,
+        model: targetModel,
+        reasoningEffort: effort,
+      });
+      setResult(res);
+    } catch (error) {
+      setErrMsg(error?.message || String(error));
+    } finally {
+      setRunning(false);
+    }
+  }
+
+  async function cancelTest() {
+    const app = backend();
+    if (!app) return;
+    try {
+      await app.CancelBenchmark();
+      setProgress((prev) => ({ ...prev, message: "正在取消测试…" }));
+    } catch (_) { /* ignore */ }
+  }
+
+  const pct = progress.total > 0 ? Math.min(100, Math.round(progress.completed * 100 / progress.total)) : 0;
+  const models = info?.models || [];
+
+  return <div className="modal-backdrop" onMouseDown={(event) => { if (event.target === event.currentTarget && !running) onClose(); }}>
+    <section className="bench-modal" role="dialog" aria-modal="true" aria-labelledby="bench-heading">
+      <div className="modal-heading">
+        <div>
+          <h2 id="bench-heading">GPT 降智 / 智力测试</h2>
+          <p className="bench-subtitle">使用统一题目直连上游接口实测模型身份、思考深度与推理表现，不修改 Codex 配置</p>
+        </div>
+        <button className="icon-button" aria-label="关闭测试窗口" onClick={() => { if (running) void cancelTest(); onClose(); }}><X size={20} /></button>
+      </div>
+
+      <div className="bench-status-bar">
+        <div className={"bench-pill " + (info?.relayReady ? "ok" : "warn")}>
+          <span className="status-dot" />
+          <strong>中转通道：</strong>
+          <span>{loadingInfo ? "检测中…" : (info?.relayMessage || "未就绪")}</span>
+        </div>
+        <div className={"bench-pill " + (info?.native?.ready ? "ok" : "warn")}>
+          <span className="status-dot" />
+          <strong>原生登录：</strong>
+          <span>{loadingInfo ? "检测中…" : (info?.native?.message || "未检测到原生令牌")}</span>
+        </div>
+        <button type="button" className="text-button" onClick={refreshStatus} disabled={running || loadingInfo}>刷新状态</button>
+      </div>
+
+      <div className="bench-controls">
+        <div className="bench-field">
+          <label>测试通道</label>
+          <div className="bench-seg" role="group" aria-label="测试通道">
+            {benchmarkModes.map((item) => <button key={item.id} type="button" className={mode === item.id ? "selected" : ""} disabled={running} onClick={() => setMode(item.id)}>{item.label}</button>)}
+          </div>
+        </div>
+        <div className="bench-field">
+          <label>题目深度</label>
+          <div className="bench-seg" role="group" aria-label="题目深度">
+            <button type="button" className={depth === "quick" ? "selected" : ""} disabled={running} onClick={() => setDepth("quick")}>快速模式（{info?.quickQuestions || 3} 题）</button>
+            <button type="button" className={depth === "full" ? "selected" : ""} disabled={running} onClick={() => setDepth("full")}>完整模式（{info?.fullQuestions || 7} 题）</button>
+          </div>
+        </div>
+        <div className="bench-field">
+          <label htmlFor="bench-model-input">目标模型（可自由选择或输入）</label>
+          <input id="bench-model-input" list="bench-model-list" value={selectedModel} disabled={running} onChange={(e) => setSelectedModel(e.target.value)} placeholder="例如 gpt-6.3-astra" />
+          <datalist id="bench-model-list">
+            {models.map((item) => <option key={item} value={item} />)}
+          </datalist>
+        </div>
+        <div className="bench-field">
+          <label htmlFor="bench-effort-select">推理强度（reasoning.effort）</label>
+          <select id="bench-effort-select" value={effort} disabled={running} onChange={(e) => setEffort(e.target.value)}>
+            {reasoningEfforts.map((item) => <option key={item.id} value={item.id}>{item.label}</option>)}
+          </select>
+        </div>
+      </div>
+
+      <div className="bench-actions">
+        {!running
+          ? <button type="button" className="save-button" onClick={startTest} disabled={!selectedModel.trim()}>开始测试</button>
+          : <button type="button" className="bench-cancel-btn" onClick={cancelTest}>取消测试</button>}
+        {running && <div className="bench-progress">
+          <div className="bench-progress-head"><span>{progress.message || "正在测试…"}</span><span>{progress.total ? progress.completed + "/" + progress.total : ""}</span></div>
+          <div className="update-progress"><span style={{ width: Math.max(5, pct) + "%" }} /></div>
+        </div>}
+      </div>
+
+      {errMsg && <div className="bench-channel-error">{errMsg}</div>}
+
+      {result && <div className="bench-results">
+        {result.comparisonSummary && <div className="bench-compare-banner">
+          <strong>同屏对比结论：</strong><span>{result.comparisonSummary}</span>
+        </div>}
+        {result.cancelled && <div className="bench-channel-error">测试已被手动取消，以下为已完成的局部结果。</div>}
+        <div className="bench-grid">
+          {result.native && <BenchmarkChannelCard channel={result.native} />}
+          {result.relay && <BenchmarkChannelCard channel={result.relay} />}
+        </div>
+      </div>}
+    </section>
+  </div>;
+}
+
 export function App() {
   const [connection, setConnection] = useState("api");
   const [apiModels, setApiModels] = useState([]);
@@ -86,6 +307,7 @@ export function App() {
   const [update, setUpdate] = useState(idleUpdate);
   const [usage, setUsage] = useState(null);
   const [showUsage, setShowUsage] = useState(false);
+  const [showBenchmark, setShowBenchmark] = useState(false);
   const updating = activeUpdateStages.includes(update.stage);
 
   function showError(error) {
@@ -364,6 +586,7 @@ export function App() {
           {update.stage === "error" && <button className="text-button" onClick={checkUpdates}>重试</button>}
         </div>}
         <div className="setting-item"><div><strong>诊断日志</strong><span>导出启动和更新记录，自动隐藏凭据</span></div><button className="text-button" onClick={exportDiagnostics}>导出诊断</button></div>
+        <div className="setting-item"><div><strong>降智 / 智力测试</strong><span>原生登录与中转双通道同屏实测，核对模型与思考深度</span></div><button className="text-button" onClick={() => { setShowSettings(false); setShowBenchmark(true); }}>打开测试</button></div>
         <div className="setting-item"><div><strong>本机连接</strong><span>代理仅在本机运行，退出客户端后停止</span></div></div>
         <div className="setting-item"><div><strong>API Key 保护</strong><span>使用 Windows DPAPI 加密保存在本机</span></div></div>
       </section>
@@ -373,6 +596,7 @@ export function App() {
       {update.stage !== "checking" && updateBar}
     </button>}
     {showUsage && usage && <UsageDetail usage={usage} onClose={() => setShowUsage(false)} />}
+    {showBenchmark && <BenchmarkModal initialModel={model} onClose={() => setShowBenchmark(false)} />}
     {notice && <div className="toast" role="alert">{notice}<button type="button" aria-label="关闭提示" onClick={() => setNotice("")}><X size={15} /></button></div>}
   </div>;
 }

@@ -35,6 +35,9 @@ type BridgeApp struct {
 	entitlements accountEntitlements
 	cloudModels  map[string][]string
 	status       string
+	benchMu      sync.Mutex
+	benchCancel  context.CancelFunc
+	benchActive  bool
 }
 
 type bridgeViewState struct {
@@ -122,6 +125,7 @@ func (app *BridgeApp) startup(ctx context.Context) {
 }
 
 func (app *BridgeApp) shutdown(context.Context) {
+	app.CancelBenchmark()
 	stopActiveProxy()
 }
 
@@ -650,4 +654,110 @@ func bridgeUpstreamStatus() string {
 		return activeProxy.upstreamSnapshot()
 	}
 	return ""
+}
+
+func (app *BridgeApp) GetBenchmarkStatus() BenchmarkStatusInfo {
+	app.mu.Lock()
+	baseURL := app.baseURL
+	apiKey := app.apiKey
+	models := append([]string(nil), app.models...)
+	app.mu.Unlock()
+
+	if strings.TrimSpace(baseURL) == "" {
+		baseURL = defaultBaseURL
+	}
+	resolvedURL := remoteAPIBaseURL(baseURL)
+	relayReady := strings.TrimSpace(apiKey) != ""
+	relayMessage := "已保存中转 API Key，可直接测试"
+	if !relayReady {
+		relayMessage = "尚未保存中转 API Key，请先在主界面保存"
+	}
+
+	app.benchMu.Lock()
+	running := app.benchActive
+	app.benchMu.Unlock()
+
+	return BenchmarkStatusInfo{
+		RelayReady:     relayReady,
+		RelayBaseURL:   resolvedURL,
+		RelayMessage:   relayMessage,
+		Native:         readEffectiveNativeAuth(),
+		Models:         mergeBenchmarkModels(models),
+		Running:        running,
+		QuickQuestions: len(selectBenchmarkQuestions(benchmarkDepthQuick)),
+		FullQuestions:  len(selectBenchmarkQuestions(benchmarkDepthFull)),
+	}
+}
+
+func (app *BridgeApp) RunBenchmark(opts BenchmarkOptions) (BenchmarkResult, error) {
+	normalized, err := normalizeBenchmarkOptions(opts)
+	if err != nil {
+		return BenchmarkResult{}, err
+	}
+
+	app.benchMu.Lock()
+	if app.benchActive {
+		app.benchMu.Unlock()
+		return BenchmarkResult{}, errors.New("已有智力测试正在运行，请等待完成或先取消。")
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	app.benchActive = true
+	app.benchCancel = cancel
+	app.benchMu.Unlock()
+
+	defer func() {
+		cancel()
+		app.benchMu.Lock()
+		app.benchActive = false
+		app.benchCancel = nil
+		app.benchMu.Unlock()
+	}()
+
+	app.mu.Lock()
+	baseURL := app.baseURL
+	apiKey := app.apiKey
+	app.mu.Unlock()
+	if strings.TrimSpace(baseURL) == "" {
+		baseURL = defaultBaseURL
+	}
+
+	var resolvedURL string
+	if normalized.Mode == benchmarkModeRelay || normalized.Mode == benchmarkModeCompare {
+		resolvedURL = remoteAPIBaseURL(baseURL)
+	}
+	var nativeAuth nativeAuthStatus
+	if normalized.Mode == benchmarkModeNative || normalized.Mode == benchmarkModeCompare {
+		nativeAuth = readEffectiveNativeAuth()
+	}
+
+	runner := &benchmarkRunner{
+		relayBaseURL:       resolvedURL,
+		relayAPIKey:        apiKey,
+		nativeResponsesURL: defaultNativeResponsesURL,
+		nativeAuth:         nativeAuth,
+		onProgress: func(p BenchmarkProgress) {
+			app.emitBenchmark(p)
+		},
+	}
+	return runner.run(ctx, normalized)
+}
+
+func (app *BridgeApp) CancelBenchmark() bool {
+	app.benchMu.Lock()
+	cancel := app.benchCancel
+	app.benchMu.Unlock()
+	if cancel != nil {
+		cancel()
+		return true
+	}
+	return false
+}
+
+func (app *BridgeApp) emitBenchmark(progress BenchmarkProgress) {
+	app.mu.Lock()
+	ctx := app.ctx
+	app.mu.Unlock()
+	if ctx != nil {
+		wailsruntime.EventsEmit(ctx, "bridge:benchmark", progress)
+	}
 }
