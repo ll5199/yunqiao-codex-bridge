@@ -47,6 +47,8 @@ type chineseLocaleState struct {
 	Translated        int    `json:"translated"`
 	VisibleChinese    int    `json:"visibleChinese"`
 	VisibleEnglish    int    `json:"visibleEnglish"`
+	LayerPatched      bool   `json:"layerPatched"`
+	HTMLLang          string `json:"htmlLang"`
 	Mode              string `json:"mode"`
 	Error             string `json:"error"`
 	Heartbeat         int64  `json:"heartbeat"`
@@ -265,11 +267,27 @@ func injectTarget(webSocketURL, expression string) error {
 	return nil
 }
 
+// chineseUIReady reports whether the visible Codex UI is predominantly Chinese.
+// A few fallback translations on an otherwise English page are not enough.
+func chineseUIReady(state chineseLocaleState) bool {
+	if !state.Installed || !state.Active {
+		return false
+	}
+	if state.VisibleChinese < 3 || state.VisibleChinese < state.VisibleEnglish {
+		return false
+	}
+	return true
+}
+
+func describeChineseLocaleState(state chineseLocaleState) string {
+	return fmt.Sprintf("mode=%s active=%t official_catalog=%t layer_patched=%t fallback=%t translated=%d visible_zh=%d visible_en=%d html_lang=%s error=%q",
+		state.Mode, state.Active, state.OfficialSetting, state.LayerPatched, state.FallbackInstalled, state.Translated, state.VisibleChinese, state.VisibleEnglish, state.HTMLLang, state.Error)
+}
+
 func waitForChineseLocalization(port int, timeout time.Duration) (chineseLocaleState, error) {
 	client := &http.Client{Timeout: 1500 * time.Millisecond}
 	deadline := time.Now().Add(timeout)
 	var lastState chineseLocaleState
-	var activeState chineseLocaleState
 	var lastError error
 	for time.Now().Before(deadline) {
 		targets, err := listCDPTargets(client, port)
@@ -292,20 +310,15 @@ func waitForChineseLocalization(port int, timeout time.Duration) (chineseLocaleS
 			if state.Installed {
 				lastState = state
 			}
-			if state.Installed && state.Active && (state.OfficialSetting || state.FallbackInstalled) {
-				activeState = state
-			}
-			if state.Installed && state.Active && state.OfficialSetting {
+			if chineseUIReady(state) {
 				return state, nil
 			}
 		}
 		time.Sleep(250 * time.Millisecond)
 	}
-	if activeState.Installed && activeState.Active {
-		return activeState, nil
-	}
-	if lastState.Error != "" {
-		return lastState, fmt.Errorf("中文设置未生效：%s", lastState.Error)
+	if lastState.Installed {
+		return lastState, fmt.Errorf("中文界面未生效（可见中文 %d 处，英文 %d 处，官方中文包=%t，多语言开关补丁=%t）：%s",
+			lastState.VisibleChinese, lastState.VisibleEnglish, lastState.OfficialSetting, lastState.LayerPatched, describeChineseLocaleState(lastState))
 	}
 	if lastError != nil {
 		return lastState, fmt.Errorf("无法确认中文界面：%w", lastError)

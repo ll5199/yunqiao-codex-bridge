@@ -16,10 +16,11 @@ func TestInjectionContainsIndependentSentinelAndModelPatch(t *testing.T) {
 		`text === "yunqiao"`,
 		`localeOverride`,
 		`installStatsigSetter`,
-		`localeSyncStarted`,
+		`wrapGetLayer`,
+		`patchStatsigPrototype`,
+		`layerPatched`,
 		`__yunqiaoChineseLocaleStatus`,
 		`fallbackInstalled`,
-		`process-restart.v1`,
 		`uiTranslations`,
 		`[data-testid='conversation-turn']`,
 		`__YUNQIAO_LOCALIZATION_ONLY__`,
@@ -37,7 +38,12 @@ func TestInjectionContainsIndependentSentinelAndModelPatch(t *testing.T) {
 		}
 	}
 	if strings.Contains(rendererInjection, "window.location.reload()") {
-		t.Fatal("locale injection still uses a renderer reload instead of requesting a full Codex process restart")
+		t.Fatal("locale injection still uses a renderer reload")
+	}
+	for _, removed := range []string{"vscode://codex/", "localeSyncStarted", "process-restart.v1", "restartRequired: true"} {
+		if strings.Contains(rendererInjection, removed) {
+			t.Fatalf("locale injection still uses the removed renderer setting route: %q", removed)
+		}
 	}
 	for _, unsafe := range []string{"captureImages(payload)", "captureImages(event?.data)", "captureImages(result)", "proxyImageRecoveryChecked"} {
 		if strings.Contains(rendererInjection, unsafe) {

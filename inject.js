@@ -55,88 +55,17 @@
     defineNavigatorGetter("language", locale);
     defineNavigatorGetter("languages", languages);
 
-    const waitForBridge = () => new Promise((resolve) => {
-      const started = Date.now();
-      const check = () => {
-        const bridge = window.electronBridge;
-        if (bridge && typeof bridge.sendMessageFromView === "function") return resolve(bridge);
-        if (Date.now() - started > 6000) return resolve(null);
-        setTimeout(check, 50);
-      };
-      check();
-    });
-
-    const callSetting = (bridge, method, params) => new Promise((resolve, reject) => {
-      const requestId = typeof crypto?.randomUUID === "function"
-        ? crypto.randomUUID()
-        : `yunqiao-locale-${Date.now()}-${Math.random().toString(16).slice(2)}`;
-      let timer;
-      const cleanup = () => {
-        clearTimeout(timer);
-        window.removeEventListener("message", onMessage);
-      };
-      const onMessage = (event) => {
-        const message = event?.data;
-        if (message?.type !== "fetch-response" || message.requestId !== requestId) return;
-        cleanup();
-        if (message.responseType !== "success") return reject(new Error(message.error || "locale setting failed"));
-        try {
-          resolve(JSON.parse(message.bodyJsonString || "null"));
-        } catch (error) {
-          reject(error);
-        }
-      };
-      window.addEventListener("message", onMessage);
-      timer = setTimeout(() => {
-        cleanup();
-        reject(new Error("locale setting timeout"));
-      }, 5000);
-      Promise.resolve(bridge.sendMessageFromView({
-        type: "fetch",
-        requestId,
-        method: "POST",
-        url: `vscode://codex/${method}`,
-        body: JSON.stringify({ params }),
-      })).catch((error) => {
-        cleanup();
-        reject(error);
-      });
-    });
-
-    const localeSyncStarted = Date.now();
-    const localeProcessRestartKey = "yunqiao.locale.process-restart.v1";
-    const syncOfficialLocale = async () => {
+    // Since v1.6.14 the launcher writes [desktop] localeOverride = "zh-CN" to
+    // ~/.codex/config.toml before Codex starts. Newer Codex builds removed the
+    // renderer vscode://codex get-setting/set-setting route, so the page no
+    // longer tries to change the setting and never asks for a restart.
+    const officialCatalogActive = () => {
       try {
-        const bridge = await waitForBridge();
-        if (!bridge) throw new Error("electron bridge unavailable");
-        const response = await callSetting(bridge, "get-setting", { key: "localeOverride" });
-        if ((response?.value ?? null) === locale) {
-          try {
-            localStorage.removeItem(localeProcessRestartKey);
-          } catch {
-          }
-          updateLocaleStatus({ officialSetting: true, restartRequired: false, mode: localeStatus.fallbackInstalled ? "official+fallback" : "official", error: "" });
-          try {
-            sessionStorage.removeItem("yunqiao.locale.reload");
-          } catch {
-          }
-          return;
-        }
-        await callSetting(bridge, "set-setting", { key: "localeOverride", value: locale });
-        try {
-          localStorage.setItem(localeProcessRestartKey, String(Date.now()));
-        } catch {
-        }
-        // Electron chooses its message catalog in the main process. A renderer
-        // reload is not sufficient after changing localeOverride, so let the
-        // launcher perform one clean full-process restart.
-        updateLocaleStatus({ officialSetting: true, restartRequired: true, mode: "official-updated", error: "" });
-      } catch (error) {
-        updateLocaleStatus({ error: String(error?.message || error || "locale setting failed").slice(0, 160) });
-        if (Date.now() - localeSyncStarted < 120000) setTimeout(syncOfficialLocale, 1500);
+        return /^zh/i.test(String(document.documentElement.lang || ""));
+      } catch {
+        return false;
       }
     };
-    void syncOfficialLocale();
 
     // The official zh-CN catalog is still preferred. This exact-match fallback
     // only touches application chrome and never translates conversation text,
@@ -238,6 +167,7 @@
       const root = document.body || document.documentElement;
       let chinese = 0;
       let english = 0;
+      let englishDictionary = 0;
       if (root) {
         const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
         let node;
@@ -247,16 +177,26 @@
           const value = String(node.nodeValue || "").trim();
           if (!value) continue;
           if (/[\u3400-\u9fff]/.test(value)) chinese++;
-          if (uiTranslations.has(value)) english++;
+          // Any remaining Latin UI label counts as English, not only the
+          // dictionary entries, so a mostly English page is detected.
+          else if (/[A-Za-z]{2,}/.test(value)) english++;
+          if (uiTranslations.has(value)) englishDictionary++;
         }
       }
+      const officialActive = officialCatalogActive();
+      const enoughText = chinese + english >= 3;
+      const chineseDominant = enoughText && chinese >= 3 && chinese >= english;
       updateLocaleStatus({
-        active: chinese > 0,
+        active: chineseDominant,
+        officialSetting: officialActive || localeStatus.officialSetting,
+        officialCatalog: officialActive,
         fallbackInstalled: !!fallbackObserver,
         translated: translatedTotal,
         visibleChinese: chinese,
         visibleEnglish: english,
-        mode: localeStatus.officialSetting ? (translatedTotal > 0 ? "official+fallback" : "official") : "fallback",
+        visibleEnglishDictionary: englishDictionary,
+        htmlLang: (() => { try { return String(document.documentElement.lang || ""); } catch { return ""; } })(),
+        mode: officialActive ? (translatedTotal > 0 ? "official+fallback" : "official") : "fallback",
       });
     };
     const translateTree = (root) => {
@@ -311,7 +251,95 @@
       return config;
     };
 
+    // Codex desktop decides whether to load its bundled zh-CN catalog with
+    // getLayer("72216192").get("enable_i18n", false). Layers and dynamic configs
+    // are separate stores, so getLayer must be patched as well.
+    const i18nLayerID = "72216192";
+    const layerForced = new WeakSet();
+    const forceLayer = (layer, name) => {
+      if (!layer || typeof layer !== "object" || String(name) !== i18nLayerID) return layer;
+      try {
+        if (layerForced.has(layer)) return layer;
+      } catch {
+      }
+      if (typeof layer.get === "function") {
+        const originalGet = layer.get;
+        try {
+          layer.get = function (key, fallback) {
+            if (key === "enable_i18n") return true;
+            return originalGet.call(this, key, fallback);
+          };
+          try { layerForced.add(layer); } catch {}
+        } catch {
+          try {
+            Object.defineProperty(layer, "get", {
+              configurable: true,
+              value: function (key, fallback) {
+                if (key === "enable_i18n") return true;
+                return originalGet.call(this, key, fallback);
+              },
+            });
+          } catch {
+          }
+        }
+      }
+      try {
+        if (layer.__value && typeof layer.__value === "object") layer.__value = { ...layer.__value, enable_i18n: true };
+        if (layer.value && typeof layer.value === "object") layer.value = { ...layer.value, enable_i18n: true };
+      } catch {
+      }
+      updateLocaleStatus({ layerPatched: true });
+      return layer;
+    };
+    const wrapGetLayer = (owner) => {
+      if (!owner || (typeof owner !== "object" && typeof owner !== "function")) return;
+      if (typeof owner.getLayer !== "function" || owner.__yunqiaoGetLayerPatched) return;
+      const original = owner.getLayer;
+      const wrapped = function (name, options) {
+        return forceLayer(original.call(this, name, options), name);
+      };
+      try {
+        owner.getLayer = wrapped;
+        owner.__yunqiaoGetLayerPatched = true;
+      } catch {
+        try {
+          Object.defineProperty(owner, "getLayer", { configurable: true, writable: true, value: wrapped });
+          owner.__yunqiaoGetLayerPatched = true;
+        } catch {
+        }
+      }
+    };
+    const patchClientLayer = (client) => {
+      if (!client || typeof client !== "object") return;
+      wrapGetLayer(client);
+      try { wrapGetLayer(Object.getPrototypeOf(client)); } catch {}
+      try {
+        if (typeof client.getLayer === "function") forceLayer(client.getLayer(i18nLayerID, { disableExposureLog: true }), i18nLayerID);
+      } catch {
+      }
+    };
+    // React hooks may hold the Statsig client prototype method directly.
+    const patchStatsigPrototype = () => {
+      try {
+        const root = window.__STATSIG__ || globalThis.__STATSIG__;
+        const candidates = [];
+        if (root && typeof root === "object") {
+          if (root.firstInstance) candidates.push(root.firstInstance);
+          if (root.instances && typeof root.instances === "object") candidates.push(...Object.values(root.instances));
+        }
+        for (const client of candidates) {
+          if (!client) continue;
+          let proto = Object.getPrototypeOf(client);
+          for (let depth = 0; proto && depth < 3; depth++, proto = Object.getPrototypeOf(proto)) {
+            if (Object.prototype.hasOwnProperty.call(proto, "getLayer")) wrapGetLayer(proto);
+          }
+        }
+      } catch {
+      }
+    };
+
     const patchI18nClient = (client) => {
+      patchClientLayer(client);
       if (!client || typeof client.getDynamicConfig !== "function") return;
       if (!client.__yunqiaoI18nPatched) {
         const original = client.getDynamicConfig.bind(client);
@@ -356,9 +384,11 @@
     };
 
     installStatsigSetter();
+    patchStatsigPrototype();
     const started = Date.now();
     const timer = setInterval(() => {
       patchI18nRoot(window.__STATSIG__ || globalThis.__STATSIG__);
+      patchStatsigPrototype();
       updateLocaleStatus({});
       if (Date.now() - started > 120000) clearInterval(timer);
     }, 100);

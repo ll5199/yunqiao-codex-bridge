@@ -945,7 +945,7 @@ func startSaveAndLaunch() {
 		if localeErr != nil {
 			diagnosticLog("locale.localization_failed", localeErr.Error())
 		} else {
-			diagnosticLog("locale.ready", fmt.Sprintf("mode=%s official=%t fallback=%t translated=%d visible_zh=%d visible_en=%d", localeState.Mode, localeState.OfficialSetting, localeState.FallbackInstalled, localeState.Translated, localeState.VisibleChinese, localeState.VisibleEnglish))
+			diagnosticLog("locale.ready", describeChineseLocaleState(localeState))
 		}
 		menuErr := <-menuResult
 		if localeErr != nil {
@@ -1023,7 +1023,7 @@ func startNativeLaunch() {
 			postUpdate(uiUpdate{Status: fmt.Sprintf("官方账号已启动，但中文界面未确认；详情见 %s", diagnosticLogPath()), Done: true})
 			return
 		}
-		diagnosticLog("locale.native_ready", fmt.Sprintf("mode=%s official=%t fallback=%t translated=%d visible_zh=%d visible_en=%d", localeState.Mode, localeState.OfficialSetting, localeState.FallbackInstalled, localeState.Translated, localeState.VisibleChinese, localeState.VisibleEnglish))
+		diagnosticLog("locale.native_ready", describeChineseLocaleState(localeState))
 		if menuErr != nil {
 			diagnosticLog("menu.native_localization_failed", menuErr.Error())
 			postUpdate(uiUpdate{Status: fmt.Sprintf("官方账号与中文页面已启动，但原生菜单汉化失败；详情见 %s", diagnosticLogPath()), Done: true})

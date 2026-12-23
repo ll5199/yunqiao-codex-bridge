@@ -408,6 +408,7 @@ func (app *BridgeApp) launchWithCredentials(baseURL, apiKey string, models []str
 		app.setStatus(message)
 		return message, nil
 	}
+	diagnosticLog("locale.ready", describeChineseLocaleState(localeState))
 	if menuErr != nil {
 		diagnosticLog("menu.localization_failed", menuErr.Error())
 		message := fmt.Sprintf("代理已启动，模型目录已写入，但原生菜单汉化失败；详情见 %s", diagnosticLogPath())
@@ -459,6 +460,7 @@ func (app *BridgeApp) launchOfficial() (string, error) {
 	}
 	menuErr := <-menuResult
 	if err != nil {
+		diagnosticLog("locale.native_localization_failed", err.Error())
 		message := fmt.Sprintf("官方账号已启动，但中文界面未确认；详情见 %s", diagnosticLogPath())
 		app.setStatus(message)
 		return message, nil
@@ -468,6 +470,7 @@ func (app *BridgeApp) launchOfficial() (string, error) {
 		app.setStatus(message)
 		return message, nil
 	}
+	diagnosticLog("locale.native_ready", describeChineseLocaleState(locale))
 	diagnosticLog("launch.native_ready", "provider=official")
 	message := "已通过官方账号启动 Codex。"
 	app.setStatus(message)

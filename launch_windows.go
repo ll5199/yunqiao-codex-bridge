@@ -86,6 +86,9 @@ func launchCodexApplication(install codexInstallation, arguments string) error {
 			return err
 		}
 	}
+	// Write the Chinese UI preference before Codex starts so it is read on
+	// this launch and no extra restart is needed.
+	prepareCodexChineseLocale()
 	diagnosticLog("launch.application_entry", install.AUMID)
 	pid, err := activateAndConfirmCodex(install.AUMID, arguments, activateApplication, officialCodexProcessAlive, 10*time.Second)
 	if err != nil {
@@ -274,5 +277,17 @@ func init() {
 		// Explorer parses /select itself and needs the quotes around the path.
 		command.SysProcAttr = &syscall.SysProcAttr{CmdLine: `explorer.exe /select,"` + path + `"`}
 		_ = command.Start()
+	}
+}
+
+func prepareCodexChineseLocale() {
+	changed, err := ensureDesktopLocaleOverride()
+	switch {
+	case err != nil:
+		diagnosticLog("locale.config_write_failed", err.Error())
+	case changed:
+		diagnosticLog("locale.config_written", "desktop.localeOverride=zh-CN")
+	default:
+		diagnosticLog("locale.config_ok", "desktop.localeOverride=zh-CN already set")
 	}
 }
