@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -309,5 +310,49 @@ func TestBenchmarkZeroReasoningOnHighEffortSuspected(t *testing.T) {
 	}
 	if res.Relay.Rating != benchmarkRatingSuspected {
 		t.Fatalf("expected 疑似降智 when high effort returns 0 reasoning_tokens, got %s (%s)", res.Relay.Rating, res.Relay.RatingReason)
+	}
+}
+
+func TestSyncedBenchmarkModelsOnlySyncedModels(t *testing.T) {
+	synced := []string{" yunqiao-auto ", "gpt-6.3-astra", "gpt-6.2-sol", "gpt-6.3-astra", "", "  "}
+	got := syncedBenchmarkModels(synced)
+	want := []string{"gpt-6.3-astra", "gpt-6.2-sol"}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("syncedBenchmarkModels = %v, want %v", got, want)
+	}
+}
+
+func TestSyncedBenchmarkModelsEmptyWhenNothingSynced(t *testing.T) {
+	for _, input := range [][]string{nil, {}, {"yunqiao-auto"}} {
+		if got := syncedBenchmarkModels(input); len(got) != 0 {
+			t.Fatalf("expected no models for %v (no built-in fallback list), got %v", input, got)
+		}
+	}
+}
+
+func TestBenchmarkStatusInfoSelectedModelJSON(t *testing.T) {
+	body, err := json.Marshal(BenchmarkStatusInfo{Models: syncedBenchmarkModels([]string{"yunqiao-auto", "gpt-6.3-astra"}), SelectedModel: "yunqiao-auto"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var decoded map[string]any
+	if err := json.Unmarshal(body, &decoded); err != nil {
+		t.Fatal(err)
+	}
+	if decoded["selectedModel"] != "yunqiao-auto" {
+		t.Fatalf("selectedModel missing from status JSON: %s", body)
+	}
+	models, _ := decoded["models"].([]any)
+	if len(models) != 1 || models[0] != "gpt-6.3-astra" {
+		t.Fatalf("unexpected models in status JSON: %s", body)
+	}
+}
+
+func TestNormalizeBenchmarkOptionsRejectsEmptyModel(t *testing.T) {
+	if _, err := normalizeBenchmarkOptions(BenchmarkOptions{Mode: "relay", Model: "  "}); err == nil {
+		t.Fatal("expected error for empty model")
+	}
+	if _, err := normalizeBenchmarkOptions(BenchmarkOptions{Mode: "compare", Model: smartRouterModel}); err == nil {
+		t.Fatal("expected error for yunqiao-auto")
 	}
 }

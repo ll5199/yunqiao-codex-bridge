@@ -34,24 +34,10 @@ const (
 	benchmarkRatingAnomaly   = "明显异常"
 )
 
-var commonBenchmarkModels = []string{
-	"gpt-6.3-astra",
-	"gpt-6.2-astra",
-	"gpt-6.2-sol",
-	"gpt-6.1-sol",
-	"gpt-6-astra",
-	"gpt-6-sol",
-	"gpt-6-luna",
-	"gpt-5.4",
-	"gpt-5.3-codex",
-	"o3",
-	"o4-mini",
-}
-
 type BenchmarkOptions struct {
 	Mode            string `json:"mode"`            // "relay" | "native" | "compare"
 	Depth           string `json:"depth"`           // "quick" | "full"
-	Model           string `json:"model"`           // user-selected or typed model name
+	Model           string `json:"model"`           // model selected from the synced model list
 	ReasoningEffort string `json:"reasoningEffort"` // "" | "low" | "medium" | "high" | "xhigh"
 }
 
@@ -60,7 +46,8 @@ type BenchmarkStatusInfo struct {
 	RelayBaseURL   string           `json:"relayBaseURL"`
 	RelayMessage   string           `json:"relayMessage"`
 	Native         nativeAuthStatus `json:"native"`
-	Models         []string         `json:"models"`
+	Models         []string         `json:"models"` // synced relay models (without yunqiao-auto)
+	SelectedModel  string           `json:"selectedModel"`
 	Running        bool             `json:"running"`
 	QuickQuestions int              `json:"quickQuestions"`
 	FullQuestions  int              `json:"fullQuestions"`
@@ -310,21 +297,22 @@ func gradeStrictSumParityJSON(expectedSum int, expectedParity string) func(strin
 	}
 }
 
-func mergeBenchmarkModels(synced []string) []string {
-	seen := make(map[string]bool)
-	result := make([]string, 0, len(synced)+len(commonBenchmarkModels))
-	add := func(list []string) {
-		for _, item := range list {
-			name := strings.TrimSpace(item)
-			if name == "" || name == smartRouterModel || seen[name] {
-				continue
-			}
-			seen[name] = true
-			result = append(result, name)
+// syncedBenchmarkModels returns the relay models the launcher has already
+// fetched/synced (the same list written into the Codex model catalog), without
+// the virtual smart-routing model yunqiao-auto, which the benchmark rejects
+// because it is not a concrete model. No built-in fallback models are added, so
+// the intelligence test only offers models the user's group actually returned.
+func syncedBenchmarkModels(synced []string) []string {
+	seen := make(map[string]bool, len(synced))
+	result := make([]string, 0, len(synced))
+	for _, item := range synced {
+		name := strings.TrimSpace(item)
+		if name == "" || name == smartRouterModel || seen[name] {
+			continue
 		}
+		seen[name] = true
+		result = append(result, name)
 	}
-	add(synced)
-	add(commonBenchmarkModels)
 	return result
 }
 
@@ -343,7 +331,7 @@ func normalizeBenchmarkOptions(opts BenchmarkOptions) (BenchmarkOptions, error) 
 
 	opts.Model = strings.TrimSpace(opts.Model)
 	if opts.Model == "" {
-		return opts, errors.New("请选择或输入要测试的模型名称")
+		return opts, errors.New("请先选择要测试的模型")
 	}
 	if opts.Model == smartRouterModel {
 		return opts, errors.New("请选择具体模型名称（不能对智能路由虚拟模型执行智力测试）")

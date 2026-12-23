@@ -664,6 +664,7 @@ func (app *BridgeApp) GetBenchmarkStatus() BenchmarkStatusInfo {
 	baseURL := app.baseURL
 	apiKey := app.apiKey
 	models := append([]string(nil), app.models...)
+	selected := app.model
 	app.mu.Unlock()
 
 	if strings.TrimSpace(baseURL) == "" {
@@ -685,7 +686,8 @@ func (app *BridgeApp) GetBenchmarkStatus() BenchmarkStatusInfo {
 		RelayBaseURL:   resolvedURL,
 		RelayMessage:   relayMessage,
 		Native:         readEffectiveNativeAuth(),
-		Models:         mergeBenchmarkModels(models),
+		Models:         syncedBenchmarkModels(models),
+		SelectedModel:  strings.TrimSpace(selected),
 		Running:        running,
 		QuickQuestions: len(selectBenchmarkQuestions(benchmarkDepthQuick)),
 		FullQuestions:  len(selectBenchmarkQuestions(benchmarkDepthFull)),
