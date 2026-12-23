@@ -209,3 +209,5 @@ h2 { margin: 0; font-size: 16px; font-weight: 700; color: #16312b; }
 .bench-q-detail code { padding: 1px 4px; border-radius: 4px; background: #f0f5f2; font-size: 11.5px; }
 .bench-q-detail small { color: #69786e; font-size: 11px; }
 .bench-q-err-text { color: #a44436; }
+.bench-model-hint { font-size: 12px; line-height: 1.5; color: #5b6d64; }
+.bench-model-hint.warn { color: #b45309; }

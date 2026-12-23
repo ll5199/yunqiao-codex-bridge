@@ -130,7 +130,7 @@ function BenchmarkModal({ initialModel, onClose }) {
   const [loadingInfo, setLoadingInfo] = useState(true);
   const [mode, setMode] = useState("compare");
   const [depth, setDepth] = useState("quick");
-  const [selectedModel, setSelectedModel] = useState(initialModel && initialModel !== autoModel ? initialModel : "");
+  const [selectedModel, setSelectedModel] = useState("");
   const [effort, setEffort] = useState("");
   const [running, setRunning] = useState(false);
   const [progress, setProgress] = useState({ completed: 0, total: 0, message: "" });
@@ -147,7 +147,15 @@ function BenchmarkModal({ initialModel, onClose }) {
     try {
       const data = await app.GetBenchmarkStatus();
       setInfo(data);
-      setSelectedModel((prev) => prev || data?.models?.[0] || "");
+      const list = (data?.models || []).filter((item) => item && item !== autoModel);
+      // Keep the user's current pick on refresh; otherwise prefer the model
+      // selected on the main screen (or the saved default) when it is in the
+      // synced list, falling back to the first synced model.
+      setSelectedModel((prev) => {
+        if (prev && list.includes(prev)) return prev;
+        const preferred = [initialModel, data?.selectedModel].find((item) => item && item !== autoModel && list.includes(item));
+        return preferred || list[0] || "";
+      });
     } catch (error) {
       setErrMsg(error?.message || String(error));
     } finally {
@@ -169,7 +177,8 @@ function BenchmarkModal({ initialModel, onClose }) {
     const app = backend();
     if (!app) return setErrMsg("客户端服务尚未启动");
     const targetModel = selectedModel.trim();
-    if (!targetModel) return setErrMsg("请先选择或输入要测试的模型名称");
+    if (!models.length) return setErrMsg("尚未获取到模型，请先在主界面获取模型");
+    if (!targetModel || !models.includes(targetModel)) return setErrMsg("请从已获取的模型中选择要测试的模型");
     setErrMsg("");
     setResult(null);
     setRunning(true);
@@ -199,7 +208,9 @@ function BenchmarkModal({ initialModel, onClose }) {
   }
 
   const pct = progress.total > 0 ? Math.min(100, Math.round(progress.completed * 100 / progress.total)) : 0;
-  const models = info?.models || [];
+  const models = (info?.models || []).filter((item) => item && item !== autoModel);
+  const noModels = !loadingInfo && models.length === 0;
+  const canStart = models.length > 0 && models.includes(selectedModel);
 
   return <div className="modal-backdrop" onMouseDown={(event) => { if (event.target === event.currentTarget && !running) onClose(); }}>
     <section className="bench-modal" role="dialog" aria-modal="true" aria-labelledby="bench-heading">
@@ -240,11 +251,14 @@ function BenchmarkModal({ initialModel, onClose }) {
           </div>
         </div>
         <div className="bench-field">
-          <label htmlFor="bench-model-input">目标模型（可自由选择或输入）</label>
-          <input id="bench-model-input" list="bench-model-list" value={selectedModel} disabled={running} onChange={(e) => setSelectedModel(e.target.value)} placeholder="例如 gpt-6.3-astra" />
-          <datalist id="bench-model-list">
-            {models.map((item) => <option key={item} value={item} />)}
-          </datalist>
+          <label htmlFor="bench-model-select">目标模型（从已获取的模型中选择）</label>
+          <select id="bench-model-select" value={models.includes(selectedModel) ? selectedModel : ""} disabled={running || models.length === 0} onChange={(e) => setSelectedModel(e.target.value)}>
+            {models.length === 0 && <option value="">{loadingInfo ? "正在读取模型…" : "暂无已获取的模型"}</option>}
+            {models.map((item) => <option key={item} value={item}>{item}</option>)}
+          </select>
+          {noModels
+            ? <small className="bench-model-hint warn">尚未获取到模型，请先在主界面点击保存并获取模型，再回到这里刷新状态。</small>
+            : <small className="bench-model-hint">{mode === "native" ? "原生登录没有单独的模型列表，这里列出启动器已获取的中转模型。" : mode === "compare" ? "同屏对比时，原生与中转两个通道使用同一个模型。" : "列表与同步到 Codex 的模型一致（不含智能路由 yunqiao-auto）。"}</small>}
         </div>
         <div className="bench-field">
           <label htmlFor="bench-effort-select">推理强度（reasoning.effort）</label>
@@ -256,7 +270,7 @@ function BenchmarkModal({ initialModel, onClose }) {
 
       <div className="bench-actions">
         {!running
-          ? <button type="button" className="save-button" onClick={startTest} disabled={!selectedModel.trim()}>开始测试</button>
+          ? <button type="button" className="save-button" onClick={startTest} disabled={!canStart}>开始测试</button>
           : <button type="button" className="bench-cancel-btn" onClick={cancelTest}>取消测试</button>}
         {running && <div className="bench-progress">
           <div className="bench-progress-head"><span>{progress.message || "正在测试…"}</span><span>{progress.total ? progress.completed + "/" + progress.total : ""}</span></div>
@@ -291,6 +305,7 @@ export function App() {
   const [launched, setLaunched] = useState(false);
   const [launching, setLaunching] = useState(false);
   const launchLocked = useRef(false);
+  const modelRevision = useRef(0);
   const [status, setStatus] = useState("正在读取本机配置…");
   const [notice, setNotice] = useState("");
   const [showKey, setShowKey] = useState(false);
@@ -319,19 +334,33 @@ export function App() {
   useEffect(() => {
     const unsubscribeStatus = window.runtime?.EventsOn?.("bridge:status", setStatus);
     const unsubscribeUpdate = window.runtime?.EventsOn?.("bridge:update", (progress) => setUpdate((current) => ({ ...current, ...progress })));
-    const unsubscribe = () => { unsubscribeStatus?.(); unsubscribeUpdate?.(); };
+    // Background startup sync pushes the refreshed relay model list here.
+    const unsubscribeModels = window.runtime?.EventsOn?.("bridge:models", (state) => {
+      if (!state) return;
+      modelRevision.current = Math.max(modelRevision.current, state.modelRevision || 0);
+      const found = state.models || [];
+      setApiModels(found);
+      setHasKey(Boolean(state.hasAPIKey));
+      if (state.baseURL) setApiUrl(state.baseURL);
+      setModel((prev) => (prev !== autoModel && found.includes(prev) ? prev : found.includes(autoModel) ? autoModel : state.selectedModel || found[0] || autoModel));
+    });
+    const unsubscribe = () => { unsubscribeStatus?.(); unsubscribeUpdate?.(); unsubscribeModels?.(); };
     const app = backend();
     if (!app) {
       setStatus("客户端服务尚未就绪");
       return () => unsubscribe?.();
     }
     app.GetState().then((state) => {
-      const found = state.models || [];
+      // Don't overwrite a newer list already delivered by the startup sync.
+      const syncedAlready = (state.modelRevision || 0) < modelRevision.current;
+      const found = syncedAlready ? null : state.models || [];
       setApiUrl(state.baseURL || "https://api.velyn65.com/v1");
       setHasKey(Boolean(state.hasAPIKey));
       setSaved(Boolean(state.hasAPIKey));
-      setApiModels(found);
-      setModel(found.includes(autoModel) ? autoModel : state.selectedModel || autoModel);
+      if (found) {
+        setApiModels(found);
+        setModel(found.includes(autoModel) ? autoModel : state.selectedModel || autoModel);
+      }
       setVersion(state.version || "1.6.5");
       setStatus(state.status || "准备就绪");
       setCloud(state.cloud || emptyCloud);
