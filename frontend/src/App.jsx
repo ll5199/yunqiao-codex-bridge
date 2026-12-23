@@ -305,6 +305,7 @@ export function App() {
   const [launched, setLaunched] = useState(false);
   const [launching, setLaunching] = useState(false);
   const launchLocked = useRef(false);
+  const modelRevision = useRef(0);
   const [status, setStatus] = useState("正在读取本机配置…");
   const [notice, setNotice] = useState("");
   const [showKey, setShowKey] = useState(false);
@@ -333,19 +334,33 @@ export function App() {
   useEffect(() => {
     const unsubscribeStatus = window.runtime?.EventsOn?.("bridge:status", setStatus);
     const unsubscribeUpdate = window.runtime?.EventsOn?.("bridge:update", (progress) => setUpdate((current) => ({ ...current, ...progress })));
-    const unsubscribe = () => { unsubscribeStatus?.(); unsubscribeUpdate?.(); };
+    // Background startup sync pushes the refreshed relay model list here.
+    const unsubscribeModels = window.runtime?.EventsOn?.("bridge:models", (state) => {
+      if (!state) return;
+      modelRevision.current = Math.max(modelRevision.current, state.modelRevision || 0);
+      const found = state.models || [];
+      setApiModels(found);
+      setHasKey(Boolean(state.hasAPIKey));
+      if (state.baseURL) setApiUrl(state.baseURL);
+      setModel((prev) => (prev !== autoModel && found.includes(prev) ? prev : found.includes(autoModel) ? autoModel : state.selectedModel || found[0] || autoModel));
+    });
+    const unsubscribe = () => { unsubscribeStatus?.(); unsubscribeUpdate?.(); unsubscribeModels?.(); };
     const app = backend();
     if (!app) {
       setStatus("客户端服务尚未就绪");
       return () => unsubscribe?.();
     }
     app.GetState().then((state) => {
-      const found = state.models || [];
+      // Don't overwrite a newer list already delivered by the startup sync.
+      const syncedAlready = (state.modelRevision || 0) < modelRevision.current;
+      const found = syncedAlready ? null : state.models || [];
       setApiUrl(state.baseURL || "https://api.velyn65.com/v1");
       setHasKey(Boolean(state.hasAPIKey));
       setSaved(Boolean(state.hasAPIKey));
-      setApiModels(found);
-      setModel(found.includes(autoModel) ? autoModel : state.selectedModel || autoModel);
+      if (found) {
+        setApiModels(found);
+        setModel(found.includes(autoModel) ? autoModel : state.selectedModel || autoModel);
+      }
       setVersion(state.version || "1.6.5");
       setStatus(state.status || "准备就绪");
       setCloud(state.cloud || emptyCloud);

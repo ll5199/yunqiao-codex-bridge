@@ -36,6 +36,7 @@ type BridgeApp struct {
 	cloudModels  map[string][]string
 	status       string
 	benchMu      sync.Mutex
+	modelSyncGen uint64 // bumped whenever models/connection change outside startup sync
 	benchCancel  context.CancelFunc
 	benchActive  bool
 }
@@ -45,6 +46,7 @@ type bridgeViewState struct {
 	HasAPIKey      bool           `json:"hasAPIKey"`
 	Models         []string       `json:"models"`
 	SelectedModel  string         `json:"selectedModel"`
+	ModelRevision  uint64         `json:"modelRevision"`
 	Version        string         `json:"version"`
 	UpstreamStatus string         `json:"upstreamStatus"`
 	Running        bool           `json:"running"`
@@ -114,6 +116,7 @@ func (app *BridgeApp) startup(ctx context.Context) {
 		app.setStatus("已读取配置，但 API Key 解密失败，请重新输入并保存。")
 		return
 	}
+	go app.syncModelsOnStartup()
 	if result, e := os.ReadFile(filepath.Join(applicationDirectory(), "update-result.txt")); e == nil {
 		app.setStatus(string(result))
 		_ = os.Remove(filepath.Join(applicationDirectory(), "update-result.txt"))
@@ -146,6 +149,7 @@ func (app *BridgeApp) GetState() bridgeViewState {
 		HasAPIKey:      app.apiKey != "",
 		Models:         append([]string(nil), app.models...),
 		SelectedModel:  app.model,
+		ModelRevision:  app.modelSyncGen,
 		Version:        appVersion,
 		Status:         app.status,
 		Running:        codexIsRunning(),
@@ -166,6 +170,7 @@ func (app *BridgeApp) FetchModels(baseURL, apiKey string) (modelFetchResult, err
 	}
 	app.mu.Lock()
 	app.baseURL, app.models = resolved, append([]string(nil), models...)
+	app.modelSyncGen++
 	if !containsString(models, app.model) {
 		app.model = chooseDefaultModel(models, app.model)
 	}
@@ -206,6 +211,7 @@ func (app *BridgeApp) SaveConnection(baseURL, apiKey, selectedModel string) (bri
 	app.mu.Lock()
 	app.baseURL, app.apiKey = resolved, apiKey
 	app.models, app.model = append([]string(nil), models...), selectedModel
+	app.modelSyncGen++
 	app.mu.Unlock()
 	app.setStatus(fmt.Sprintf("配置已加密保存，已同步 %d 个模型。", len(models)))
 	return app.GetState(), nil
@@ -274,6 +280,11 @@ func (app *BridgeApp) LogoutCloud() cloudViewState {
 func (app *BridgeApp) Launch(connection, provider, selectedModel, baseURL, apiKey string) (string, error) {
 	app.opMu.Lock()
 	defer app.opMu.Unlock()
+	// Any launch (re)writes the Codex model catalog, so a startup sync still in
+	// flight must not overwrite it afterwards.
+	app.mu.Lock()
+	app.modelSyncGen++
+	app.mu.Unlock()
 	if codexIsRunning() {
 		return "Codex 已在运行，请先退出 Codex 后再启动。", nil
 	}
@@ -765,4 +776,57 @@ func (app *BridgeApp) emitBenchmark(progress BenchmarkProgress) {
 	if ctx != nil {
 		wailsruntime.EventsEmit(ctx, "bridge:benchmark", progress)
 	}
+}
+
+// syncModelsOnStartup re-fetches the saved relay connection's models once per
+// launcher start, in the background. See runStartupModelSync.
+func (app *BridgeApp) syncModelsOnStartup() {
+	defer func() {
+		if r := recover(); r != nil {
+			diagnosticLog("models.startup_sync_panic", fmt.Sprint(r))
+		}
+	}()
+	runStartupModelSync(startupSyncDeps{
+		snapshot: func() modelSyncSnapshot {
+			app.mu.Lock()
+			defer app.mu.Unlock()
+			return modelSyncSnapshot{
+				baseURL: app.baseURL, apiKey: app.apiKey,
+				models: append([]string(nil), app.models...), model: app.model,
+				generation: app.modelSyncGen,
+			}
+		},
+		commit: func(baseURL string, models []string, selected string) {
+			app.mu.Lock()
+			defer app.mu.Unlock()
+			app.baseURL = baseURL
+			app.models = append([]string(nil), models...)
+			app.model = selected
+			app.modelSyncGen++
+		},
+		lockOps:   app.opMu.Lock,
+		unlockOps: app.opMu.Unlock,
+		fetch:     fetchModelsWithRemotePolicy,
+		persist: func(baseURL, apiKey string, models []string, selected string) error {
+			return saveApplicationConfig(baseURL, apiKey, models, selected, false)
+		},
+		catalog: func(models []string, selected string) (bool, error) {
+			codexHome, err := effectiveCodexHome()
+			if err != nil {
+				return false, err
+			}
+			return refreshBridgeModelCatalog(codexHome, models, selected)
+		},
+		log:    diagnosticLog,
+		status: app.setStatus,
+		notify: func() {
+			app.mu.Lock()
+			ctx := app.ctx
+			app.mu.Unlock()
+			if ctx != nil {
+				wailsruntime.EventsEmit(ctx, "bridge:models", app.GetState())
+			}
+		},
+		codexRun: codexIsRunning,
+	})
 }
