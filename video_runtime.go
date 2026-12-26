@@ -32,6 +32,7 @@ var (
 		"https://www.python.org/ftp/python/3.11.9/python-3.11.9-embed-amd64.zip",
 	}
 	videoGetPipDownloadURLs = []string{
+		"https://index.velyn65.com/download/get-pip.py",
 		"https://bootstrap.pypa.io/get-pip.py",
 	}
 	videoPyPIMirrorURLs = []string{
@@ -41,6 +42,7 @@ var (
 		"https://pypi.org/simple/",
 	}
 	videoFFmpegDownloadURLs = []string{
+		"https://index.velyn65.com/download/ffmpeg-win64-essentials.zip",
 		"https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip",
 		"https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl.zip",
 	}

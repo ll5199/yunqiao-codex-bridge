@@ -173,6 +173,48 @@ func TestExtractFFmpegBinaries(t *testing.T) {
 	}
 }
 
+func TestExtractFFmpegBinariesRepackagedLayout(t *testing.T) {
+	// Self-hosted China mirror layout: bin/ffmpeg.exe, bin/ffprobe.exe, LICENSE.
+	ffZip := createTestZip(t, map[string]string{
+		"bin/ffmpeg.exe":  "fake-ffmpeg",
+		"bin/ffprobe.exe": "fake-ffprobe",
+		"LICENSE":         "license",
+	})
+	binDir := filepath.Join(t.TempDir(), "ffmpeg", "bin")
+	if err := extractFFmpegBinaries(ffZip, binDir); err != nil {
+		t.Fatalf("extractFFmpegBinaries failed for repackaged layout: %v", err)
+	}
+	gotFFmpeg, err := os.ReadFile(filepath.Join(binDir, "ffmpeg.exe"))
+	if err != nil || string(gotFFmpeg) != "fake-ffmpeg" {
+		t.Fatalf("ffmpeg.exe not extracted from bin/ layout: %q err=%v", gotFFmpeg, err)
+	}
+	gotProbe, err := os.ReadFile(filepath.Join(binDir, "ffprobe.exe"))
+	if err != nil || string(gotProbe) != "fake-ffprobe" {
+		t.Fatalf("ffprobe.exe not extracted from bin/ layout: %q err=%v", gotProbe, err)
+	}
+	if fileExists(filepath.Join(binDir, "LICENSE")) {
+		t.Fatalf("LICENSE should not be extracted into binDir")
+	}
+}
+
+func TestVideoRuntimeChinaDownloadSources(t *testing.T) {
+	if len(videoFFmpegDownloadURLs) < 3 || videoFFmpegDownloadURLs[0] != "https://index.velyn65.com/download/ffmpeg-win64-essentials.zip" {
+		t.Fatalf("expected self-hosted FFmpeg source first, got %v", videoFFmpegDownloadURLs)
+	}
+	if videoFFmpegDownloadURLs[1] != "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip" {
+		t.Fatalf("expected gyan.dev fallback second, got %v", videoFFmpegDownloadURLs)
+	}
+	if videoFFmpegDownloadURLs[2] != "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl.zip" {
+		t.Fatalf("expected BtbN fallback third, got %v", videoFFmpegDownloadURLs)
+	}
+	if len(videoGetPipDownloadURLs) < 2 || videoGetPipDownloadURLs[0] != "https://index.velyn65.com/download/get-pip.py" {
+		t.Fatalf("expected self-hosted get-pip.py first, got %v", videoGetPipDownloadURLs)
+	}
+	if videoGetPipDownloadURLs[1] != "https://bootstrap.pypa.io/get-pip.py" {
+		t.Fatalf("expected bootstrap.pypa.io get-pip fallback, got %v", videoGetPipDownloadURLs)
+	}
+}
+
 func TestParseFFmpegVersionLine(t *testing.T) {
 	out := "ffmpeg version 9.1-essentials_build-www.gyan.dev Copyright (c) 2000-2026\nbuilt with gcc\n"
 	got := parseFFmpegVersionLine(out)

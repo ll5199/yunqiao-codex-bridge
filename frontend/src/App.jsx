@@ -533,7 +533,7 @@ export function App() {
         setApiModels(found);
         setModel(found.includes(autoModel) ? autoModel : state.selectedModel || autoModel);
       }
-      setVersion(state.version || "1.7.0");
+      setVersion(state.version || "1.7.1");
       app.GetVideoRuntimeStatus?.().then((st) => { if (st) setVideoRuntime(st); }).catch(() => {});
       setStatus(state.status || "准备就绪");
       setCloud(state.cloud || emptyCloud);
