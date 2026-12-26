@@ -39,6 +39,7 @@ type BridgeApp struct {
 	modelSyncGen uint64 // bumped whenever models/connection change outside startup sync
 	benchCancel  context.CancelFunc
 	benchActive  bool
+	videoRuntime *videoRuntimeManager
 }
 
 type bridgeViewState struct {
@@ -117,6 +118,7 @@ func (app *BridgeApp) startup(ctx context.Context) {
 		return
 	}
 	go app.syncModelsOnStartup()
+	go app.videoRuntimeManager().EnsurePathSyncedIfInstalled()
 	if result, e := os.ReadFile(filepath.Join(applicationDirectory(), "update-result.txt")); e == nil {
 		app.setStatus(string(result))
 		_ = os.Remove(filepath.Join(applicationDirectory(), "update-result.txt"))
@@ -129,6 +131,7 @@ func (app *BridgeApp) startup(ctx context.Context) {
 
 func (app *BridgeApp) shutdown(context.Context) {
 	app.CancelBenchmark()
+	app.CancelVideoRuntimeInstall()
 	stopActiveProxy()
 }
 
@@ -372,6 +375,7 @@ func (app *BridgeApp) launchWithCredentials(baseURL, apiKey string, models []str
 	if err != nil {
 		return "", err
 	}
+	app.videoRuntimeManager().EnsurePathSyncedIfInstalled()
 	app.setStatus("正在启动 Codex…")
 	if err := launchCodex(install); err != nil {
 		return "", err
@@ -441,6 +445,7 @@ func (app *BridgeApp) launchOfficial() (string, error) {
 	if err != nil {
 		return "", err
 	}
+	app.videoRuntimeManager().EnsurePathSyncedIfInstalled()
 	app.setStatus("正在使用官方账号启动 Codex…")
 	if err := launchCodex(install); err != nil {
 		return "", err
@@ -829,4 +834,52 @@ func (app *BridgeApp) syncModelsOnStartup() {
 		},
 		codexRun: codexIsRunning,
 	})
+}
+
+func (app *BridgeApp) videoRuntimeManager() *videoRuntimeManager {
+	app.mu.Lock()
+	defer app.mu.Unlock()
+	if app.videoRuntime == nil {
+		app.videoRuntime = newVideoRuntimeManager("", app.emitVideoRuntime)
+	}
+	return app.videoRuntime
+}
+
+func (app *BridgeApp) emitVideoRuntime(st videoRuntimeStatus) {
+	app.mu.Lock()
+	ctx := app.ctx
+	app.mu.Unlock()
+	if ctx != nil {
+		wailsruntime.EventsEmit(ctx, "bridge:video-runtime", st)
+	}
+}
+
+func (app *BridgeApp) GetVideoRuntimeStatus() videoRuntimeStatus {
+	return app.videoRuntimeManager().Status()
+}
+
+func (app *BridgeApp) RefreshVideoRuntimeStatus() videoRuntimeStatus {
+	return app.videoRuntimeManager().RefreshStatus()
+}
+
+func (app *BridgeApp) InstallVideoRuntime(force bool) (videoRuntimeStatus, error) {
+	return app.videoRuntimeManager().StartInstall(force)
+}
+
+func (app *BridgeApp) CancelVideoRuntimeInstall() videoRuntimeStatus {
+	app.mu.Lock()
+	mgr := app.videoRuntime
+	app.mu.Unlock()
+	if mgr == nil {
+		return app.videoRuntimeManager().Status()
+	}
+	return mgr.CancelInstall()
+}
+
+func (app *BridgeApp) UninstallVideoRuntime() (videoRuntimeStatus, error) {
+	return app.videoRuntimeManager().Uninstall()
+}
+
+func (app *BridgeApp) OpenVideoRuntimeDir() error {
+	return openVideoRuntimeDir(app.videoRuntimeManager().InstallDir())
 }

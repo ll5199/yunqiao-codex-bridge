@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { Check, Eye, EyeOff, Link2, Minus, Play, Settings2, ShieldCheck, Square, UserRound, X } from "lucide-react";
+import { Check, Download, Eye, EyeOff, Film, FolderOpen, Link2, Minus, Play, RefreshCw, Settings2, ShieldCheck, Square, Trash2, UserRound, X } from "lucide-react";
 
 const connections = { api: "外部 API", bridge: "云桥账号", official: "官方账号" };
 const autoModel = "yunqiao-auto";
@@ -7,6 +7,7 @@ const emptyCloud = { loggedIn: false, providers: [], usage: [] };
 const backend = () => window.go?.main?.BridgeApp;
 const activeUpdateStages = ["checking", "downloading", "verifying", "installing", "restarting"];
 const idleUpdate = { stage: "idle", percent: 0, message: "", latest: "", notes: "" };
+const emptyVideoRuntime = { installed: false, installing: false, state: "not_installed", progress: 0, stage: "idle", message: "尚未安装本地视频渲染组件（按需下载，不占启动器本体体积）。", pythonVersion: "", ffmpegVersion: "", packages: {}, installDir: "", diskUsageMB: 0, pathSynced: false, error: "" };
 // The 云桥账号 login stays implemented but is hidden from the connection picker.
 const hiddenConnections = ["bridge"];
 const lowBalance = 2;
@@ -294,6 +295,174 @@ function BenchmarkModal({ initialModel, onClose }) {
   </div>;
 }
 
+function VideoRuntimeModal({ runtime, onUpdate, onClose, onError }) {
+  const [busy, setBusy] = useState(false);
+  const [confirmUninstall, setConfirmUninstall] = useState(false);
+
+  useEffect(() => {
+    const app = backend();
+    app?.GetVideoRuntimeStatus?.().then((st) => { if (st) onUpdate(st); }).catch(() => {});
+  }, []);
+
+  const badgeMap = {
+    not_installed: { label: "未安装", cls: "missing" },
+    installing: { label: "下载安装中", cls: "working" },
+    ready: { label: "已就绪", cls: "ready" },
+    error: { label: "安装失败", cls: "error" },
+  };
+  const badge = badgeMap[runtime.state] || badgeMap.not_installed;
+
+  async function startInstall(force = false) {
+    const app = backend();
+    if (!app?.InstallVideoRuntime) return onError(new Error("客户端服务尚未就绪"));
+    setBusy(true);
+    setConfirmUninstall(false);
+    try {
+      const st = await app.InstallVideoRuntime(force);
+      if (st) onUpdate(st);
+    } catch (error) {
+      onError(error);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function cancelInstall() {
+    const app = backend();
+    if (!app?.CancelVideoRuntimeInstall) return;
+    try {
+      const st = await app.CancelVideoRuntimeInstall();
+      if (st) onUpdate(st);
+    } catch (error) {
+      onError(error);
+    }
+  }
+
+  async function refreshStatus() {
+    const app = backend();
+    if (!app?.RefreshVideoRuntimeStatus) return;
+    setBusy(true);
+    try {
+      const st = await app.RefreshVideoRuntimeStatus();
+      if (st) onUpdate(st);
+    } catch (error) {
+      onError(error);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function openDir() {
+    const app = backend();
+    if (!app?.OpenVideoRuntimeDir) return;
+    try {
+      await app.OpenVideoRuntimeDir();
+    } catch (error) {
+      onError(error);
+    }
+  }
+
+  async function uninstall() {
+    const app = backend();
+    if (!app?.UninstallVideoRuntime) return;
+    setBusy(true);
+    setConfirmUninstall(false);
+    try {
+      const st = await app.UninstallVideoRuntime();
+      if (st) onUpdate(st);
+    } catch (error) {
+      onError(error);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  const pkgs = runtime.packages || {};
+  const tiles = [
+    { label: "Python", value: runtime.pythonVersion || "—" },
+    { label: "FFmpeg", value: runtime.ffmpegVersion || "—" },
+    { label: "OpenCV", value: pkgs.opencv || "—" },
+    { label: "NumPy", value: pkgs.numpy || "—" },
+    { label: "SciPy", value: pkgs.scipy || "—" },
+    { label: "Pillow", value: pkgs.pillow || "—" },
+    { label: "磁盘占用", value: runtime.diskUsageMB ? runtime.diskUsageMB.toFixed(1) + " MB" : "—" },
+    { label: "用户 PATH", value: runtime.pathSynced ? "已自动注册" : "待同步" },
+  ];
+
+  return <div className="modal-backdrop" onMouseDown={(event) => { if (event.target === event.currentTarget) onClose(); }}>
+    <section className="vr-modal" role="dialog" aria-modal="true" aria-labelledby="vr-heading">
+      <div className="modal-heading">
+        <div className="vr-title-group">
+          <h2 id="vr-heading">本地视频渲染组件</h2>
+          <span className={"vr-badge " + badge.cls}>{badge.label}</span>
+        </div>
+        <button type="button" className="icon-button" aria-label="关闭组件管理" onClick={onClose}><X size={20} /></button>
+      </div>
+
+      <p className="vr-desc">
+        采用按需下载方式，不打包进启动器本体。安装便携版 Python 3.11 + OpenCV + NumPy / SciPy + Pillow + FFmpeg 后，启动器会自动配置本机用户 PATH，通过云桥启动的 Codex 终端可直接调用 <code>python</code>、<code>ffmpeg</code>、<code>ffprobe</code> 完成视频剪辑与 MP4 渲染。
+      </p>
+
+      {runtime.installing && <div className="vr-progress-card">
+        <div className="update-row"><strong>{runtime.message || "正在下载安装…"}</strong><span>{runtime.progress || 0}%</span></div>
+        <div className="update-progress" role="progressbar" aria-valuemin={0} aria-valuemax={100} aria-valuenow={runtime.progress || 0}>
+          <span style={{ width: Math.max(3, runtime.progress || 0) + "%" }} />
+        </div>
+        <small className="vr-progress-hint">首次安装需下载 Python、视觉库与 FFmpeg（优先走国内镜像），请保持网络畅通。</small>
+      </div>}
+
+      {runtime.state === "error" && !runtime.installing && <div className="bench-channel-error">
+        <strong>安装未完成：</strong>{runtime.error || runtime.message}
+      </div>}
+
+      {runtime.installed && !runtime.installing && <>
+        <div className="vr-grid">
+          {tiles.map((item) => <div key={item.label} className="vr-tile">
+            <span>{item.label}</span>
+            <strong title={item.value}>{item.value}</strong>
+          </div>)}
+        </div>
+      </>}
+
+      {runtime.installDir && <div className="vr-path-row">
+        <span>安装目录</span>
+        <code title={runtime.installDir}>{runtime.installDir}</code>
+      </div>}
+
+      <div className="vr-actions">
+        {runtime.installing ? <>
+          <button type="button" className="vr-btn danger" onClick={cancelInstall}>取消安装</button>
+        </> : <>
+          {!runtime.installed ? (
+            <button type="button" className="vr-btn primary" disabled={busy} onClick={() => startInstall(false)}>
+              <Download size={15} />一键下载安装
+            </button>
+          ) : (
+            <button type="button" className="vr-btn secondary" disabled={busy} onClick={() => startInstall(true)}>
+              <Download size={15} />重新安装
+            </button>
+          )}
+          <button type="button" className="vr-btn secondary" disabled={busy} onClick={refreshStatus}>
+            <RefreshCw size={15} />重新检测
+          </button>
+          <button type="button" className="vr-btn secondary" disabled={busy} onClick={openDir}>
+            <FolderOpen size={15} />打开目录
+          </button>
+          {runtime.installed && (!confirmUninstall ? (
+            <button type="button" className="vr-btn danger-ghost" disabled={busy} onClick={() => setConfirmUninstall(true)}>
+              <Trash2 size={15} />卸载组件
+            </button>
+          ) : (
+            <button type="button" className="vr-btn danger" disabled={busy} onClick={uninstall}>
+              确认卸载并清理 PATH
+            </button>
+          ))}
+        </>}
+      </div>
+    </section>
+  </div>;
+}
+
 export function App() {
   const [connection, setConnection] = useState("api");
   const [apiModels, setApiModels] = useState([]);
@@ -323,6 +492,8 @@ export function App() {
   const [usage, setUsage] = useState(null);
   const [showUsage, setShowUsage] = useState(false);
   const [showBenchmark, setShowBenchmark] = useState(false);
+  const [videoRuntime, setVideoRuntime] = useState(emptyVideoRuntime);
+  const [showVideoRuntime, setShowVideoRuntime] = useState(false);
   const updating = activeUpdateStages.includes(update.stage);
 
   function showError(error) {
@@ -344,7 +515,8 @@ export function App() {
       if (state.baseURL) setApiUrl(state.baseURL);
       setModel((prev) => (prev !== autoModel && found.includes(prev) ? prev : found.includes(autoModel) ? autoModel : state.selectedModel || found[0] || autoModel));
     });
-    const unsubscribe = () => { unsubscribeStatus?.(); unsubscribeUpdate?.(); unsubscribeModels?.(); };
+    const unsubscribeVideo = window.runtime?.EventsOn?.("bridge:video-runtime", (st) => { if (st) setVideoRuntime(st); });
+    const unsubscribe = () => { unsubscribeStatus?.(); unsubscribeUpdate?.(); unsubscribeModels?.(); unsubscribeVideo?.(); };
     const app = backend();
     if (!app) {
       setStatus("客户端服务尚未就绪");
@@ -361,7 +533,8 @@ export function App() {
         setApiModels(found);
         setModel(found.includes(autoModel) ? autoModel : state.selectedModel || autoModel);
       }
-      setVersion(state.version || "1.6.5");
+      setVersion(state.version || "1.7.0");
+      app.GetVideoRuntimeStatus?.().then((st) => { if (st) setVideoRuntime(st); }).catch(() => {});
       setStatus(state.status || "准备就绪");
       setCloud(state.cloud || emptyCloud);
       setRuntimeState(state);
@@ -561,7 +734,7 @@ export function App() {
   return <div className="desktop-shell">
     <header className="topbar">
       <div className="brand-lockup"><div className="brand-mark"><Link2 size={24} strokeWidth={2.8} /></div><strong>云桥</strong><span>Codex Bridge</span><i /><small>熙楠</small></div>
-      <div className="top-actions"><span className="connection-state"><span className={"status-dot " + (runtimeState.upstreamStatus || !ready ? "pending" : "")} />{runtimeState.upstreamStatus || (launched ? runtimeState.proxyRunning ? "Codex 与代理运行中" : "Codex 运行中" : runtimeState.proxyRunning ? "代理运行中" : ready ? "配置已就绪" : "等待配置")}</span><button type="button" className="icon-button" aria-label="设置" title="设置" onClick={() => setShowSettings(true)}><Settings2 size={21} /></button><div className="window-controls"><button type="button" className="window-button" aria-label="最小化" onClick={() => window.runtime?.WindowMinimise?.()}><Minus size={19} /></button><button type="button" className="window-button" aria-label="最大化或还原" onClick={() => window.runtime?.WindowToggleMaximise?.()}><Square size={15} /></button><button type="button" className="window-button close" aria-label="关闭" onClick={() => backend()?.Close?.().catch(showError)}><X size={18} /></button></div></div>
+      <div className="top-actions"><span className="connection-state"><span className={"status-dot " + (runtimeState.upstreamStatus || !ready ? "pending" : "")} />{runtimeState.upstreamStatus || (launched ? runtimeState.proxyRunning ? "Codex 与代理运行中" : "Codex 运行中" : runtimeState.proxyRunning ? "代理运行中" : ready ? "配置已就绪" : "等待配置")}</span><button type="button" className={"video-pill " + videoRuntime.state} title="本地视频渲染组件（Python + OpenCV + FFmpeg）" onClick={() => setShowVideoRuntime(true)}><Film size={15} /><span>{videoRuntime.installing ? `安装中 ${videoRuntime.progress}%` : videoRuntime.installed ? "视频组件" : "视频组件"}</span>{videoRuntime.installed && !videoRuntime.installing && <i className="video-pill-dot" />}</button><button type="button" className="icon-button" aria-label="设置" title="设置" onClick={() => setShowSettings(true)}><Settings2 size={21} /></button><div className="window-controls"><button type="button" className="window-button" aria-label="最小化" onClick={() => window.runtime?.WindowMinimise?.()}><Minus size={19} /></button><button type="button" className="window-button" aria-label="最大化或还原" onClick={() => window.runtime?.WindowToggleMaximise?.()}><Square size={15} /></button><button type="button" className="window-button close" aria-label="关闭" onClick={() => backend()?.Close?.().catch(showError)}><X size={18} /></button></div></div>
     </header>
 
     <main className="workspace">
@@ -616,6 +789,7 @@ export function App() {
         </div>}
         <div className="setting-item"><div><strong>诊断日志</strong><span>导出启动和更新记录，自动隐藏凭据</span></div><button className="text-button" onClick={exportDiagnostics}>导出诊断</button></div>
         <div className="setting-item"><div><strong>降智 / 智力测试</strong><span>原生登录与中转双通道同屏实测，核对模型与思考深度</span></div><button className="text-button" onClick={() => { setShowSettings(false); setShowBenchmark(true); }}>打开测试</button></div>
+        <div className="setting-item"><div><strong>本地视频渲染组件</strong><span>{videoRuntime.installing ? `正在下载安装（${videoRuntime.progress}%）` : videoRuntime.installed ? `已就绪 · Python ${videoRuntime.pythonVersion || "3.11"} · FFmpeg ${videoRuntime.ffmpegVersion || ""}` : "按需下载便携版 Python + OpenCV + NumPy/SciPy + Pillow + FFmpeg"}</span></div><button className="text-button" onClick={() => { setShowSettings(false); setShowVideoRuntime(true); }}>打开管理</button></div>
         <div className="setting-item"><div><strong>本机连接</strong><span>代理仅在本机运行，退出客户端后停止</span></div></div>
         <div className="setting-item"><div><strong>API Key 保护</strong><span>使用 Windows DPAPI 加密保存在本机</span></div></div>
       </section>
@@ -626,6 +800,11 @@ export function App() {
     </button>}
     {showUsage && usage && <UsageDetail usage={usage} onClose={() => setShowUsage(false)} />}
     {showBenchmark && <BenchmarkModal initialModel={model} onClose={() => setShowBenchmark(false)} />}
+    {videoRuntime.installing && !showVideoRuntime && !updating && <button type="button" className="update-banner" onClick={() => setShowVideoRuntime(true)}>
+      <div className="update-row"><strong>{videoRuntime.message || "正在安装本地视频渲染组件…"}</strong><span>{videoRuntime.progress}%</span></div>
+      <div className="update-progress" role="progressbar" aria-valuemin={0} aria-valuemax={100} aria-valuenow={videoRuntime.progress}><span style={{ width: Math.max(3, videoRuntime.progress) + "%" }} /></div>
+    </button>}
+    {showVideoRuntime && <VideoRuntimeModal runtime={videoRuntime} onUpdate={setVideoRuntime} onClose={() => setShowVideoRuntime(false)} onError={showError} />}
     {notice && <div className="toast" role="alert">{notice}<button type="button" aria-label="关闭提示" onClick={() => setNotice("")}><X size={15} /></button></div>}
   </div>;
 }
