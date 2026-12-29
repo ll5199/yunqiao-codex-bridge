@@ -182,3 +182,244 @@ func listAppServerModels(t *testing.T, binary, home string) []string {
 	sort.Strings(models)
 	return models
 }
+
+func TestBridgeCatalogPreservesBuiltinFidelity(t *testing.T) {
+	allowlist := []string{
+		"gpt-6-astra",
+		"gpt-6-luna",
+		"gpt-6-sol",
+		"gpt-6.1-sol",
+		"gpt-6.2-sol",
+		"gpt-6.2-astra",
+		"gpt-6.3-astra",
+	}
+	raw, err := buildBridgeModelCatalog(allowlist, "gpt-6.3-astra")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var payload struct {
+		Models []map[string]any `json:"models"`
+	}
+	if err := json.Unmarshal(raw, &payload); err != nil {
+		t.Fatal(err)
+	}
+	bySlug := make(map[string]map[string]any, len(payload.Models))
+	for _, m := range payload.Models {
+		bySlug[stringValue(m["slug"])] = m
+	}
+
+	astra := bySlug["gpt-6.3-astra"]
+	if astra == nil {
+		t.Fatal("missing gpt-6.3-astra entry")
+	}
+	messages, ok := astra["model_messages"].(map[string]any)
+	if !ok {
+		t.Fatal("missing model_messages on gpt-6.3-astra")
+	}
+	if len(stringValue(messages["instructions_template"])) < 15000 {
+		t.Fatalf("instructions_template too short: %d", len(stringValue(messages["instructions_template"])))
+	}
+	if len(stringValue(messages["persistent_instructions"])) < 3000 {
+		t.Fatalf("persistent_instructions too short: %d", len(stringValue(messages["persistent_instructions"])))
+	}
+	if len(stringValue(astra["base_instructions"])) < 15000 {
+		t.Fatalf("base_instructions not mirrored: %d", len(stringValue(astra["base_instructions"])))
+	}
+	if astra["supports_search_tool"] != true {
+		t.Fatalf("supports_search_tool = %v, want true", astra["supports_search_tool"])
+	}
+	if astra["tool_mode"] != "code_mode_only" {
+		t.Fatalf("tool_mode = %v, want code_mode_only", astra["tool_mode"])
+	}
+	if astra["apply_patch_tool_type"] != "freeform" {
+		t.Fatalf("apply_patch_tool_type = %v, want freeform", astra["apply_patch_tool_type"])
+	}
+	if astra["supports_parallel_tool_calls"] != true {
+		t.Fatalf("supports_parallel_tool_calls = %v, want true", astra["supports_parallel_tool_calls"])
+	}
+	if astra["support_verbosity"] != true {
+		t.Fatalf("support_verbosity = %v, want true", astra["support_verbosity"])
+	}
+	if catalogIntFromAny(astra["context_window"], 0) != 272000 {
+		t.Fatalf("context_window = %v, want 272000", astra["context_window"])
+	}
+	if astra["default_reasoning_level"] != "low" {
+		t.Fatalf("default_reasoning_level = %v, want low", astra["default_reasoning_level"])
+	}
+	if astra["prefer_websockets"] != false {
+		t.Fatalf("prefer_websockets = %v, want false", astra["prefer_websockets"])
+	}
+	for _, stripped := range []string{"upgrade", "availability_nux", "minimal_client_version", "available_in_plans"} {
+		if _, exists := astra[stripped]; exists {
+			t.Fatalf("field %s should be omitted in relay catalog", stripped)
+		}
+	}
+	efforts := extractEffortNames(astra["supported_reasoning_levels"])
+	wantEfforts := []string{"low", "medium", "high", "xhigh", "max", "ultra", "persistent"}
+	if !reflect.DeepEqual(efforts, wantEfforts) {
+		t.Fatalf("gpt-6.3-astra efforts = %v, want %v", efforts, wantEfforts)
+	}
+
+	if catalogIntFromAny(bySlug["gpt-6.2-sol"]["context_window"], 0) != 500000 {
+		t.Fatalf("gpt-6.2-sol context_window = %v, want 500000", bySlug["gpt-6.2-sol"]["context_window"])
+	}
+	if bySlug["gpt-6-luna"]["default_reasoning_level"] != "medium" {
+		t.Fatalf("gpt-6-luna default_reasoning_level = %v, want medium", bySlug["gpt-6-luna"]["default_reasoning_level"])
+	}
+	for _, slug := range allowlist {
+		entry := bySlug[slug]
+		if entry == nil {
+			t.Fatalf("missing allowlist model %s", slug)
+		}
+		if len(stringValue(entry["base_instructions"])) < 10000 {
+			t.Fatalf("%s base_instructions too short: %d", slug, len(stringValue(entry["base_instructions"])))
+		}
+		if entry["supports_search_tool"] != true || entry["supports_parallel_tool_calls"] != true {
+			t.Fatalf("%s missing tool capabilities", slug)
+		}
+		if !containsString(extractEffortNames(entry["supported_reasoning_levels"]), "xhigh") {
+			t.Fatalf("%s missing xhigh reasoning level", slug)
+		}
+	}
+}
+
+func TestBridgeCatalogRuntimeCacheOverridesEmbedded(t *testing.T) {
+	home := t.TempDir()
+	customInstructions := strings.Repeat("Custom runtime Codex instructions. ", 30)
+	cachePayload := map[string]any{
+		"fetched_at": "2026-12-28T00:00:00Z",
+		"models": []map[string]any{
+			{
+				"slug":                    "gpt-6.3-astra",
+				"display_name":            "GPT-6.3-Astra Runtime",
+				"description":             "Runtime cached entry",
+				"context_window":          384000,
+				"default_reasoning_level": "medium",
+				"supported_reasoning_levels": []map[string]any{
+					{"effort": "low", "description": "Low"},
+					{"effort": "medium", "description": "Medium"},
+					{"effort": "xhigh", "description": "Extra High"},
+				},
+				"supports_search_tool":         true,
+				"supports_parallel_tool_calls": true,
+				"support_verbosity":            true,
+				"prefer_websockets":            true,
+				"minimal_client_version":       "9.9.9",
+				"model_messages": map[string]any{
+					"instructions_template": customInstructions,
+				},
+			},
+		},
+	}
+	encoded, err := json.Marshal(cachePayload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(home, codexModelsCacheName), encoded, 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	path, err := writeBridgeModelCatalog(home, []string{"gpt-6.3-astra"}, "gpt-6.3-astra")
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var payload struct {
+		Models []map[string]any `json:"models"`
+	}
+	if err := json.Unmarshal(raw, &payload); err != nil {
+		t.Fatal(err)
+	}
+	var astra map[string]any
+	for _, m := range payload.Models {
+		if m["slug"] == "gpt-6.3-astra" {
+			astra = m
+		}
+	}
+	if astra == nil {
+		t.Fatal("missing gpt-6.3-astra")
+	}
+	if catalogIntFromAny(astra["context_window"], 0) != 384000 {
+		t.Fatalf("runtime cache did not override context_window: got %v", astra["context_window"])
+	}
+	if stringValue(astra["base_instructions"]) != customInstructions {
+		t.Fatal("runtime cache instructions_template was not mirrored into base_instructions")
+	}
+	if astra["prefer_websockets"] != false {
+		t.Fatal("prefer_websockets was not forced false")
+	}
+	if _, exists := astra["minimal_client_version"]; exists {
+		t.Fatal("minimal_client_version was not stripped")
+	}
+}
+
+func TestBridgeCatalogClonesFamilyAndSmartRouter(t *testing.T) {
+	raw, err := buildBridgeModelCatalog([]string{"gpt-6.4-astra", "gpt-6.3-sol", "gpt-6.1-luna", "custom-unknown-model"}, smartRouterModel)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var payload struct {
+		Models []map[string]any `json:"models"`
+	}
+	if err := json.Unmarshal(raw, &payload); err != nil {
+		t.Fatal(err)
+	}
+	bySlug := make(map[string]map[string]any, len(payload.Models))
+	for _, m := range payload.Models {
+		bySlug[stringValue(m["slug"])] = m
+	}
+
+	auto := bySlug[smartRouterModel]
+	if auto == nil {
+		t.Fatal("missing yunqiao-auto entry")
+	}
+	if auto["display_name"] != smartRouterDisplayName {
+		t.Fatalf("yunqiao-auto display_name = %v, want %s", auto["display_name"], smartRouterDisplayName)
+	}
+	if catalogIntFromAny(auto["priority"], -1) != 0 {
+		t.Fatalf("yunqiao-auto priority = %v, want 0", auto["priority"])
+	}
+	if !containsString(extractEffortNames(auto["supported_reasoning_levels"]), "persistent") {
+		t.Fatal("yunqiao-auto did not clone gpt-6.3-astra reasoning levels")
+	}
+	if len(stringValue(auto["base_instructions"])) < 15000 || auto["supports_search_tool"] != true {
+		t.Fatal("yunqiao-auto missing gpt-6.3-astra instructions or search tool")
+	}
+
+	astraNew := bySlug["gpt-6.4-astra"]
+	if astraNew["display_name"] != "gpt-6.4-astra" || !containsString(extractEffortNames(astraNew["supported_reasoning_levels"]), "persistent") {
+		t.Fatalf("gpt-6.4-astra did not clone gpt-6.3-astra: display=%v", astraNew["display_name"])
+	}
+
+	solNew := bySlug["gpt-6.3-sol"]
+	if solNew["display_name"] != "gpt-6.3-sol" || catalogIntFromAny(solNew["context_window"], 0) != 500000 {
+		t.Fatalf("gpt-6.3-sol did not clone gpt-6.2-sol: ctx=%v", solNew["context_window"])
+	}
+
+	lunaNew := bySlug["gpt-6.1-luna"]
+	if lunaNew["display_name"] != "gpt-6.1-luna" || lunaNew["default_reasoning_level"] != "medium" {
+		t.Fatalf("gpt-6.1-luna did not clone gpt-6-luna: default=%v", lunaNew["default_reasoning_level"])
+	}
+
+	unknown := bySlug["custom-unknown-model"]
+	if unknown["display_name"] != "custom-unknown-model" || unknown["supports_search_tool"] != true || len(stringValue(unknown["base_instructions"])) < 15000 {
+		t.Fatal("unknown model did not clone flagship template")
+	}
+}
+
+func extractEffortNames(raw any) []string {
+	items, ok := raw.([]any)
+	if !ok {
+		return nil
+	}
+	out := make([]string, 0, len(items))
+	for _, item := range items {
+		if m, ok := item.(map[string]any); ok {
+			out = append(out, stringValue(m["effort"]))
+		}
+	}
+	return out
+}

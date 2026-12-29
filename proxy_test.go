@@ -401,20 +401,126 @@ func TestComplexSmartRouteDoesNotForceLowReasoning(t *testing.T) {
 	}
 }
 
-func TestAutoGrokToolContinuationKeepsLowReasoning(t *testing.T) {
+func TestAutoGrokToolContinuationRespectsUserReasoningAndFallsBackWhenAbsent(t *testing.T) {
 	memory := newSmartRouteMemory(4)
 	firstBody := `{"model":"yunqiao-auto","input":"查找文件并复制内容","prompt_cache_key":"thread-low","stream":true}`
 	first := httptest.NewRequest(http.MethodPost, "http://localhost/v1/responses", strings.NewReader(firstBody))
 	_, _ = adaptResponsesRequestWithMemory(first, first.URL.Path, nil, memory)
 
-	continuationBody := `{"model":"yunqiao-auto","input":[{"type":"function_call_output","role":"tool","output":"done"}],"prompt_cache_key":"thread-low","reasoning":{"effort":"medium"},"stream":true}`
-	continuation := httptest.NewRequest(http.MethodPost, "http://localhost/v1/responses", strings.NewReader(continuationBody))
-	_, _ = adaptResponsesRequestWithMemory(continuation, continuation.URL.Path, nil, memory)
-	forwarded, _ := io.ReadAll(continuation.Body)
-	if !bytes.Contains(forwarded, []byte(`"model":"grok-4.6"`)) ||
-		!bytes.Contains(forwarded, []byte(`"reasoning":{"effort":"low"}`)) {
-		t.Fatalf("Auto Grok continuation did not keep low reasoning: %s", forwarded)
+	// Continuation without explicit effort still applies policy/memory low effort.
+	noEffortBody := `{"model":"yunqiao-auto","input":[{"type":"function_call_output","role":"tool","output":"done"}],"prompt_cache_key":"thread-low","stream":true}`
+	noEffortReq := httptest.NewRequest(http.MethodPost, "http://localhost/v1/responses", strings.NewReader(noEffortBody))
+	_, _ = adaptResponsesRequestWithMemory(noEffortReq, noEffortReq.URL.Path, nil, memory)
+	forwardedNoEffort, _ := io.ReadAll(noEffortReq.Body)
+	if !bytes.Contains(forwardedNoEffort, []byte(`"model":"grok-4.6"`)) ||
+		!bytes.Contains(forwardedNoEffort, []byte(`"reasoning":{"effort":"low"}`)) {
+		t.Fatalf("Auto Grok continuation without effort did not apply low reasoning: %s", forwardedNoEffort)
 	}
+
+	// Continuation with explicit user effort keeps user's choice and reasoning sub-fields.
+	explicitBody := `{"model":"yunqiao-auto","input":[{"type":"function_call_output","role":"tool","output":"done"}],"prompt_cache_key":"thread-low","reasoning":{"effort":"medium","summary":"auto"},"stream":true}`
+	explicitReq := httptest.NewRequest(http.MethodPost, "http://localhost/v1/responses", strings.NewReader(explicitBody))
+	_, _ = adaptResponsesRequestWithMemory(explicitReq, explicitReq.URL.Path, nil, memory)
+	forwardedExplicit, _ := io.ReadAll(explicitReq.Body)
+	var decoded map[string]any
+	if err := json.Unmarshal(forwardedExplicit, &decoded); err != nil {
+		t.Fatal(err)
+	}
+	reasoning, _ := decoded["reasoning"].(map[string]any)
+	if decoded["model"] != "grok-4.6" || reasoning["effort"] != "medium" || reasoning["summary"] != "auto" ||
+		explicitReq.Header.Get("X-Yunqiao-Reasoning-Effort") != "medium" {
+		t.Fatalf("Auto Grok continuation overwrote user reasoning: body=%s header=%s", forwardedExplicit, explicitReq.Header.Get("X-Yunqiao-Reasoning-Effort"))
+	}
+}
+
+func TestSmartRouterRespectsUserReasoningEffortAndSubfields(t *testing.T) {
+	t.Run("preserves explicit effort and summary", func(t *testing.T) {
+		body := `{"model":"yunqiao-auto","input":"inspect the workspace","reasoning":{"effort":"xhigh","summary":"detailed"},"stream":true}`
+		req := httptest.NewRequest(http.MethodPost, "http://localhost/v1/responses", strings.NewReader(body))
+		_, _ = adaptResponsesRequest(req, req.URL.Path, nil)
+		forwarded, _ := io.ReadAll(req.Body)
+		var decoded map[string]any
+		if err := json.Unmarshal(forwarded, &decoded); err != nil {
+			t.Fatal(err)
+		}
+		reasoning, _ := decoded["reasoning"].(map[string]any)
+		if decoded["model"] != "grok-4.6" {
+			t.Fatalf("expected routed model grok-4.6, got %v", decoded["model"])
+		}
+		if reasoning["effort"] != "xhigh" || reasoning["summary"] != "detailed" {
+			t.Fatalf("user reasoning was not preserved: %v", reasoning)
+		}
+		if req.Header.Get("X-Yunqiao-Reasoning-Effort") != "xhigh" {
+			t.Fatalf("header = %q, want xhigh", req.Header.Get("X-Yunqiao-Reasoning-Effort"))
+		}
+	})
+
+	t.Run("applies policy effort when effort absent while preserving summary", func(t *testing.T) {
+		body := `{"model":"yunqiao-auto","input":"inspect the workspace","reasoning":{"summary":"auto"},"stream":true}`
+		req := httptest.NewRequest(http.MethodPost, "http://localhost/v1/responses", strings.NewReader(body))
+		_, _ = adaptResponsesRequest(req, req.URL.Path, nil)
+		forwarded, _ := io.ReadAll(req.Body)
+		var decoded map[string]any
+		if err := json.Unmarshal(forwarded, &decoded); err != nil {
+			t.Fatal(err)
+		}
+		reasoning, _ := decoded["reasoning"].(map[string]any)
+		if reasoning["effort"] != "low" || reasoning["summary"] != "auto" {
+			t.Fatalf("expected policy effort low + preserved summary auto, got %v", reasoning)
+		}
+		if req.Header.Get("X-Yunqiao-Reasoning-Effort") != "low" {
+			t.Fatalf("header = %q, want low", req.Header.Get("X-Yunqiao-Reasoning-Effort"))
+		}
+	})
+}
+
+func TestSmartRouteFallbackPreservesUserReasoningEffort(t *testing.T) {
+	makeReq := func(body string) *http.Request {
+		req := httptest.NewRequest(http.MethodPost, "http://localhost/v1/responses", strings.NewReader(body))
+		raw := []byte(body)
+		req.GetBody = func() (io.ReadCloser, error) { return io.NopCloser(bytes.NewReader(raw)), nil }
+		return req
+	}
+
+	t.Run("preserves explicit effort and summary on fallback", func(t *testing.T) {
+		req := makeReq(`{"model":"gpt-6-luna","input":"hello","reasoning":{"effort":"xhigh","summary":"concise"}}`)
+		retry, err := smartRouteFallbackRequest(req, "gpt-6-sol", "low")
+		if err != nil {
+			t.Fatal(err)
+		}
+		forwarded, _ := io.ReadAll(retry.Body)
+		var decoded map[string]any
+		if err := json.Unmarshal(forwarded, &decoded); err != nil {
+			t.Fatal(err)
+		}
+		reasoning, _ := decoded["reasoning"].(map[string]any)
+		if decoded["model"] != "gpt-6-sol" || reasoning["effort"] != "xhigh" || reasoning["summary"] != "concise" {
+			t.Fatalf("fallback overwrote user reasoning: %s", forwarded)
+		}
+		if retry.Header.Get("X-Yunqiao-Reasoning-Effort") != "xhigh" {
+			t.Fatalf("fallback header = %q, want xhigh", retry.Header.Get("X-Yunqiao-Reasoning-Effort"))
+		}
+	})
+
+	t.Run("applies fallback effort when absent while keeping summary", func(t *testing.T) {
+		req := makeReq(`{"model":"gpt-6-luna","input":"hello","reasoning":{"summary":"concise"}}`)
+		retry, err := smartRouteFallbackRequest(req, "gpt-6-sol", "low")
+		if err != nil {
+			t.Fatal(err)
+		}
+		forwarded, _ := io.ReadAll(retry.Body)
+		var decoded map[string]any
+		if err := json.Unmarshal(forwarded, &decoded); err != nil {
+			t.Fatal(err)
+		}
+		reasoning, _ := decoded["reasoning"].(map[string]any)
+		if decoded["model"] != "gpt-6-sol" || reasoning["effort"] != "low" || reasoning["summary"] != "concise" {
+			t.Fatalf("fallback did not apply policy effort with summary preserved: %s", forwarded)
+		}
+		if retry.Header.Get("X-Yunqiao-Reasoning-Effort") != "low" {
+			t.Fatalf("fallback header = %q, want low", retry.Header.Get("X-Yunqiao-Reasoning-Effort"))
+		}
+	})
 }
 
 func TestAPIProxyPassesGrokResponsesToolsAndEventsThrough(t *testing.T) {
