@@ -3,8 +3,6 @@
 package main
 
 import (
-	"crypto/sha256"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -291,23 +289,6 @@ func openReleaseAsset(rawURL string, allowedHosts []string) (*http.Response, err
 		return nil, fmt.Errorf("HTTP %d", response.StatusCode)
 	}
 	return response, nil
-}
-
-func verifyFileSHA256(path, expected string) error {
-	file, err := os.Open(path)
-	if err != nil {
-		return err
-	}
-	defer file.Close()
-	hash := sha256.New()
-	if _, err := io.Copy(hash, file); err != nil {
-		return err
-	}
-	actual := hex.EncodeToString(hash.Sum(nil))
-	if !strings.EqualFold(actual, expected) {
-		return fmt.Errorf("Bridge 更新校验失败：期望 %s，实际 %s", expected, actual)
-	}
-	return nil
 }
 
 func scheduleBridgeReplacement(staged, version string) error {

@@ -1,11 +1,14 @@
 package main
 
 import (
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/url"
+	"os"
 	"strings"
 )
 
@@ -51,6 +54,10 @@ type bridgeUpdateManifest struct {
 	// ManifestURL optionally moves the update source: clients remember it and
 	// check it first from then on.
 	ManifestURL string `json:"manifest_url,omitempty"`
+	// Optional server-controlled forced update fields (backward compatible).
+	MinVersion   string `json:"min_version,omitempty"`
+	Force        bool   `json:"force,omitempty"`
+	ForceMessage string `json:"force_message,omitempty"`
 }
 
 func parseBridgeUpdateManifest(body []byte) (bridgeUpdateManifest, error) {
@@ -58,10 +65,12 @@ func parseBridgeUpdateManifest(body []byte) (bridgeUpdateManifest, error) {
 	if err := json.Unmarshal(body, &manifest); err != nil {
 		return manifest, errors.New("更新清单格式无效")
 	}
-	manifest.Version = strings.TrimPrefix(strings.TrimSpace(manifest.Version), "v")
+	manifest.Version = trimVersionPrefix(manifest.Version)
+	manifest.MinVersion = trimVersionPrefix(manifest.MinVersion)
 	manifest.DownloadURL = strings.TrimSpace(manifest.DownloadURL)
 	manifest.SHA256 = strings.ToLower(strings.TrimSpace(manifest.SHA256))
 	manifest.Notes = strings.TrimSpace(manifest.Notes)
+	manifest.ForceMessage = strings.TrimSpace(manifest.ForceMessage)
 	manifest.ManifestURL = strings.TrimSpace(manifest.ManifestURL)
 	if manifest.ManifestURL != "" && !isHTTPSURL(manifest.ManifestURL) {
 		manifest.ManifestURL = ""
@@ -79,6 +88,91 @@ func parseBridgeUpdateManifest(body []byte) (bridgeUpdateManifest, error) {
 		return manifest, errors.New("更新清单 SHA-256 不是有效十六进制")
 	}
 	return manifest, nil
+}
+
+type updateDecisionKind string
+
+const (
+	updateNone     updateDecisionKind = "none"
+	updateOptional updateDecisionKind = "optional"
+	updateForced   updateDecisionKind = "forced"
+)
+
+type updateDecision struct {
+	Kind         updateDecisionKind
+	Available    bool
+	Forced       bool
+	Current      string
+	Latest       string
+	MinVersion   string
+	Notes        string
+	ForceMessage string
+	DownloadURL  string
+}
+
+// evaluateUpdateDecision decides whether an update is none, optional, or forced.
+// Rule: forced if (manifest.Force && current < manifest.Version) or
+// (manifest.MinVersion != "" && current < manifest.MinVersion).
+func evaluateUpdateDecision(currentVersion string, manifest bridgeUpdateManifest) updateDecision {
+	current := trimVersionPrefix(currentVersion)
+	latest := trimVersionPrefix(manifest.Version)
+	minVer := trimVersionPrefix(manifest.MinVersion)
+	hasNewer := latest != "" && compareVersions(current, latest) < 0
+	belowMin := minVer != "" && compareVersions(current, minVer) < 0
+	forced := (manifest.Force && hasNewer) || belowMin
+
+	decision := updateDecision{
+		Kind:         updateNone,
+		Available:    false,
+		Forced:       false,
+		Current:      current,
+		Latest:       latest,
+		MinVersion:   minVer,
+		Notes:        truncateUpdateNotes(strings.TrimSpace(manifest.Notes), 700),
+		ForceMessage: strings.TrimSpace(manifest.ForceMessage),
+		DownloadURL:  strings.TrimSpace(manifest.DownloadURL),
+	}
+	if forced {
+		decision.Kind = updateForced
+		decision.Available = true
+		decision.Forced = true
+	} else if hasNewer {
+		decision.Kind = updateOptional
+		decision.Available = true
+	}
+	return decision
+}
+
+func truncateUpdateNotes(value string, maxRunes int) string {
+	runes := []rune(value)
+	if len(runes) <= maxRunes {
+		return value
+	}
+	return string(runes[:maxRunes]) + "…"
+}
+
+func formatForcedUpdateLaunchError(current, latest string) string {
+	if latest != "" {
+		return fmt.Sprintf("当前版本 v%s 已停止支持，请先更新到 v%s 后再启动 Codex。", current, latest)
+	}
+	return fmt.Sprintf("当前版本 v%s 已停止支持，请先完成更新后再启动 Codex。", current)
+}
+
+func verifyFileSHA256(path, expected string) error {
+	file, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer file.Close()
+	hash := sha256.New()
+	if _, err := io.Copy(hash, file); err != nil {
+		return err
+	}
+	actual := hex.EncodeToString(hash.Sum(nil))
+	if !strings.EqualFold(actual, strings.TrimSpace(expected)) {
+		return fmt.Errorf("Bridge 更新校验失败：期望 %s，实际 %s", expected, actual)
+	}
+	return nil
 }
 
 func hostAllowed(host string, allowedHosts []string) bool {
