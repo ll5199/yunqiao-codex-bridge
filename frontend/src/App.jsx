@@ -7,6 +7,7 @@ const emptyCloud = { loggedIn: false, providers: [], usage: [] };
 const backend = () => window.go?.main?.BridgeApp;
 const activeUpdateStages = ["checking", "downloading", "verifying", "installing", "restarting"];
 const idleUpdate = { stage: "idle", percent: 0, message: "", latest: "", notes: "" };
+const emptyUpdateInfo = { current: "", latest: "", minVersion: "", available: false, forced: false, notes: "", forceMessage: "", downloadURL: "" };
 const emptyVideoRuntime = { installed: false, installing: false, state: "not_installed", progress: 0, stage: "idle", message: "尚未安装本地视频渲染组件（按需下载，不占启动器本体体积）。", pythonVersion: "", ffmpegVersion: "", packages: {}, installDir: "", diskUsageMB: 0, pathSynced: false, error: "" };
 // The 云桥账号 login stays implemented but is hidden from the connection picker.
 const hiddenConnections = ["bridge"];
@@ -487,8 +488,11 @@ export function App() {
   const [cloud, setCloud] = useState(emptyCloud);
   const [provider, setProvider] = useState("");
   const [runtimeState, setRuntimeState] = useState({ running: false, proxyRunning: false });
-  const [version, setVersion] = useState("1.6.5");
+  const [version, setVersion] = useState("1.7.3");
   const [update, setUpdate] = useState(idleUpdate);
+  const [updateInfo, setUpdateInfo] = useState(emptyUpdateInfo);
+  const [bannerDismissed, setBannerDismissed] = useState(false);
+  const forcedAutoStarted = useRef("");
   const [usage, setUsage] = useState(null);
   const [showUsage, setShowUsage] = useState(false);
   const [showBenchmark, setShowBenchmark] = useState(false);
@@ -502,9 +506,31 @@ export function App() {
     setStatus("操作失败：" + message);
   }
 
+  function applyUpdateState(info) {
+    if (!info) return;
+    setUpdateInfo((prev) => {
+      if (info.latest && info.latest !== prev.latest) setBannerDismissed(false);
+      return { ...emptyUpdateInfo, ...info };
+    });
+    setUpdate((current) => {
+      if (activeUpdateStages.includes(current.stage)) return current;
+      if (info.available) {
+        return {
+          ...current,
+          stage: "available",
+          latest: info.latest || current.latest,
+          notes: info.notes || "",
+          message: (info.forced ? "发现必须更新的新版本 v" : "发现新版本 v") + info.latest,
+        };
+      }
+      return current;
+    });
+  }
+
   useEffect(() => {
     const unsubscribeStatus = window.runtime?.EventsOn?.("bridge:status", setStatus);
     const unsubscribeUpdate = window.runtime?.EventsOn?.("bridge:update", (progress) => setUpdate((current) => ({ ...current, ...progress })));
+    const unsubscribeUpdateState = window.runtime?.EventsOn?.("bridge:update-state", applyUpdateState);
     // Background startup sync pushes the refreshed relay model list here.
     const unsubscribeModels = window.runtime?.EventsOn?.("bridge:models", (state) => {
       if (!state) return;
@@ -516,7 +542,21 @@ export function App() {
       setModel((prev) => (prev !== autoModel && found.includes(prev) ? prev : found.includes(autoModel) ? autoModel : state.selectedModel || found[0] || autoModel));
     });
     const unsubscribeVideo = window.runtime?.EventsOn?.("bridge:video-runtime", (st) => { if (st) setVideoRuntime(st); });
-    const unsubscribe = () => { unsubscribeStatus?.(); unsubscribeUpdate?.(); unsubscribeModels?.(); unsubscribeVideo?.(); };
+    const triggerResumeCheck = () => {
+      if (document.visibilityState === "hidden") return;
+      backend()?.TriggerResumeUpdateCheck?.().catch?.(() => {});
+    };
+    document.addEventListener("visibilitychange", triggerResumeCheck);
+    window.addEventListener("focus", triggerResumeCheck);
+    const unsubscribe = () => {
+      unsubscribeStatus?.();
+      unsubscribeUpdate?.();
+      unsubscribeUpdateState?.();
+      unsubscribeModels?.();
+      unsubscribeVideo?.();
+      document.removeEventListener("visibilitychange", triggerResumeCheck);
+      window.removeEventListener("focus", triggerResumeCheck);
+    };
     const app = backend();
     if (!app) {
       setStatus("客户端服务尚未就绪");
@@ -533,7 +573,8 @@ export function App() {
         setApiModels(found);
         setModel(found.includes(autoModel) ? autoModel : state.selectedModel || autoModel);
       }
-      setVersion(state.version || "1.7.1");
+      setVersion(state.version || "1.7.3");
+      if (state.update) applyUpdateState(state.update);
       app.GetVideoRuntimeStatus?.().then((st) => { if (st) setVideoRuntime(st); }).catch(() => {});
       setStatus(state.status || "准备就绪");
       setCloud(state.cloud || emptyCloud);
@@ -543,6 +584,26 @@ export function App() {
     }).catch(showError);
     return () => unsubscribe?.();
   }, []);
+
+  useEffect(() => {
+    if (!updateInfo.forced) {
+      forcedAutoStarted.current = "";
+      return;
+    }
+    const blockEscape = (event) => {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        event.stopPropagation();
+      }
+    };
+    window.addEventListener("keydown", blockEscape, true);
+    const targetKey = updateInfo.latest || "__forced__";
+    if (forcedAutoStarted.current !== targetKey) {
+      forcedAutoStarted.current = targetKey;
+      void installUpdate();
+    }
+    return () => window.removeEventListener("keydown", blockEscape, true);
+  }, [updateInfo.forced, updateInfo.latest]);
 
   useEffect(() => {
     const app = backend();
@@ -661,6 +722,10 @@ export function App() {
   }
 
   async function launch() {
+    if (updateInfo.forced) {
+      showError(new Error("当前版本已停止支持，请先完成强制更新后再启动 Codex。"));
+      return;
+    }
     if (launchLocked.current || busy) return;
     const app = backend();
     if (!app) return showError(new Error("客户端服务尚未启动"));
@@ -697,15 +762,26 @@ export function App() {
     setUpdate({ ...idleUpdate, stage: "checking", message: "正在检查更新…" });
     try {
       const result = await app.CheckUpdates();
+      applyUpdateState(result);
       if (!result.available) {
         setUpdate({ ...idleUpdate, stage: "latest", message: "已是最新版 v" + result.current });
         return setStatus("云桥客户端 v" + result.current + " 已是最新版。");
       }
-      setUpdate({ ...idleUpdate, stage: "available", latest: result.latest, notes: result.notes || "", message: "发现新版本 v" + result.latest });
+      setUpdate({ ...idleUpdate, stage: "available", latest: result.latest, notes: result.notes || "", message: (result.forced ? "发现必须更新的新版本 v" : "发现新版本 v") + result.latest });
     } catch (error) {
       setUpdate({ ...idleUpdate, stage: "error", message: "检查更新失败：" + (error?.message || error) });
       showError(error);
     }
+  }
+
+  function openDownloadURL(rawURL) {
+    if (!rawURL) return;
+    const app = backend();
+    if (app?.OpenExternalURL) {
+      app.OpenExternalURL(rawURL).catch(showError);
+      return;
+    }
+    window.open(rawURL, "_blank", "noopener,noreferrer");
   }
 
   async function installUpdate() {
@@ -771,8 +847,8 @@ export function App() {
         <p className="model-hint"><span className="status-dot" />智能模型会根据任务自动路由；也可以手动选择已同步的模型</p>
       </section>}
 
-      <button type="button" className="launch-button" onClick={launch} disabled={busy || launched || !ready}><Play size={22} fill="currentColor" strokeWidth={1.5} />{launched ? "Codex 已启动" : launching ? "正在启动…" : busy ? "正在处理…" : "启动 Codex"}</button>
-      <p className="launch-footnote">{launched ? "Codex 已启动，请保持云桥客户端运行。修改连接或模型将在下次启动生效。" : ready ? "已准备就绪，将使用所选配置启动 Codex CLI。" : "请先完成连接配置"}</p>
+      <button type="button" className="launch-button" onClick={launch} disabled={busy || launched || !ready || updateInfo.forced}><Play size={22} fill="currentColor" strokeWidth={1.5} />{updateInfo.forced ? "请先更新客户端" : launched ? "Codex 已启动" : launching ? "正在启动…" : busy ? "正在处理…" : "启动 Codex"}</button>
+      <p className="launch-footnote">{updateInfo.forced ? "当前版本已停止支持，请完成强制更新后再启动 Codex。" : launched ? "Codex 已启动，请保持云桥客户端运行。修改连接或模型将在下次启动生效。" : ready ? "已准备就绪，将使用所选配置启动 Codex CLI。" : "请先完成连接配置"}</p>
     </main>
 
     <footer className="status-line" role="status" aria-live="polite"><span>{status}</span><span>云桥客户端 v{version}</span></footer>
@@ -794,10 +870,48 @@ export function App() {
         <div className="setting-item"><div><strong>API Key 保护</strong><span>使用 Windows DPAPI 加密保存在本机</span></div></div>
       </section>
     </div>}
-    {updating && !showSettings && <button type="button" className="update-banner" onClick={() => setShowSettings(true)}>
+    {updating && !showSettings && !updateInfo.forced && <button type="button" className="update-banner" onClick={() => setShowSettings(true)}>
       <div className="update-row"><strong>{update.message}</strong><span>{update.stage === "checking" ? "" : update.percent + "%"}</span></div>
       {update.stage !== "checking" && updateBar}
     </button>}
+    {updateInfo.available && !updateInfo.forced && !updating && !showSettings && !bannerDismissed && <div className="update-available-banner" role="status">
+      <div className="update-available-text">
+        <strong>发现新版本 v{updateInfo.latest}</strong>
+        {updateInfo.notes && <span>{updateInfo.notes}</span>}
+      </div>
+      <div className="update-available-actions">
+        <button type="button" className="update-button" onClick={installUpdate} disabled={busy}>立即更新</button>
+        <button type="button" className="icon-button" aria-label="稍后提醒" onClick={() => setBannerDismissed(true)}><X size={16} /></button>
+      </div>
+    </div>}
+    {updateInfo.forced && <div className="modal-backdrop forced-update-backdrop">
+      <section className="forced-update-modal" role="alertdialog" aria-modal="true" aria-labelledby="forced-update-heading">
+        <div className="forced-update-head">
+          <span className="forced-update-badge">必须更新</span>
+          <h2 id="forced-update-heading">发现必须更新的新版本 v{updateInfo.latest}</h2>
+        </div>
+        <p className="forced-update-lead">发现必须更新的新版本 v{updateInfo.latest}，当前版本 v{updateInfo.current || version} 已停止支持，请更新后继续使用</p>
+        {updateInfo.forceMessage && <div className="forced-update-message">{updateInfo.forceMessage}</div>}
+        {updateInfo.notes && <div className="forced-update-notes-box">
+          <span>更新内容</span>
+          <p className="update-notes">{updateInfo.notes}</p>
+        </div>}
+        {update.stage !== "error" ? <div className="forced-update-progress-box">
+          <div className="update-row">
+            <strong>{update.message || ("正在下载 v" + updateInfo.latest + "…")}</strong>
+            <span>{update.stage === "checking" ? "" : (update.percent || 0) + "%"}</span>
+          </div>
+          {updateBar}
+          {update.stage === "restarting" && <p className="forced-update-hint">更新已通过 SHA-256 校验，客户端将自动关闭并重启，请稍候。</p>}
+        </div> : <div className="forced-update-error-box">
+          <strong>{update.message || "更新失败，请重试或手动下载。"}</strong>
+          <div className="forced-update-actions">
+            <button type="button" className="update-button" onClick={installUpdate} disabled={busy}>重试</button>
+            {updateInfo.downloadURL && <a className="forced-manual-link" href={updateInfo.downloadURL} target="_blank" rel="noopener noreferrer" onClick={(event) => { event.preventDefault(); openDownloadURL(updateInfo.downloadURL); }}>手动下载</a>}
+          </div>
+        </div>}
+      </section>
+    </div>}
     {showUsage && usage && <UsageDetail usage={usage} onClose={() => setShowUsage(false)} />}
     {showBenchmark && <BenchmarkModal initialModel={model} onClose={() => setShowBenchmark(false)} />}
     {videoRuntime.installing && !showVideoRuntime && !updating && <button type="button" className="update-banner" onClick={() => setShowVideoRuntime(true)}>

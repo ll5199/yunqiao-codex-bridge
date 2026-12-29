@@ -40,21 +40,23 @@ type BridgeApp struct {
 	benchCancel  context.CancelFunc
 	benchActive  bool
 	videoRuntime *videoRuntimeManager
+	updater      *updateCoordinator
 }
 
 type bridgeViewState struct {
-	BaseURL        string         `json:"baseURL"`
-	HasAPIKey      bool           `json:"hasAPIKey"`
-	Models         []string       `json:"models"`
-	SelectedModel  string         `json:"selectedModel"`
-	ModelRevision  uint64         `json:"modelRevision"`
-	Version        string         `json:"version"`
-	UpstreamStatus string         `json:"upstreamStatus"`
-	Running        bool           `json:"running"`
-	ProxyRunning   bool           `json:"proxyRunning"`
-	Status         string         `json:"status"`
-	Connection     string         `json:"connection"`
-	Cloud          cloudViewState `json:"cloud"`
+	BaseURL        string          `json:"baseURL"`
+	HasAPIKey      bool            `json:"hasAPIKey"`
+	Models         []string        `json:"models"`
+	SelectedModel  string          `json:"selectedModel"`
+	ModelRevision  uint64          `json:"modelRevision"`
+	Version        string          `json:"version"`
+	UpstreamStatus string          `json:"upstreamStatus"`
+	Running        bool            `json:"running"`
+	ProxyRunning   bool            `json:"proxyRunning"`
+	Status         string          `json:"status"`
+	Connection     string          `json:"connection"`
+	Cloud          cloudViewState  `json:"cloud"`
+	Update         updateViewState `json:"update"`
 }
 
 type cloudViewState struct {
@@ -68,13 +70,6 @@ type cloudViewState struct {
 type modelFetchResult struct {
 	BaseURL string   `json:"baseURL"`
 	Models  []string `json:"models"`
-}
-
-type updateViewState struct {
-	Current   string `json:"current"`
-	Latest    string `json:"latest"`
-	Available bool   `json:"available"`
-	Notes     string `json:"notes"`
 }
 
 func main() {
@@ -114,11 +109,13 @@ func (app *BridgeApp) startup(ctx context.Context) {
 	app.model = currentConfig.DefaultModel
 	app.mu.Unlock()
 	if err != nil {
+		app.updateCoordinator().StartAutoCheck(ctx, autoUpdateInitialDelay, autoUpdateCheckInterval)
 		app.setStatus("已读取配置，但 API Key 解密失败，请重新输入并保存。")
 		return
 	}
 	go app.syncModelsOnStartup()
 	go app.videoRuntimeManager().EnsurePathSyncedIfInstalled()
+	app.updateCoordinator().StartAutoCheck(ctx, autoUpdateInitialDelay, autoUpdateCheckInterval)
 	if result, e := os.ReadFile(filepath.Join(applicationDirectory(), "update-result.txt")); e == nil {
 		app.setStatus(string(result))
 		_ = os.Remove(filepath.Join(applicationDirectory(), "update-result.txt"))
@@ -130,6 +127,7 @@ func (app *BridgeApp) startup(ctx context.Context) {
 }
 
 func (app *BridgeApp) shutdown(context.Context) {
+	app.updateCoordinator().StopAutoCheck()
 	app.CancelBenchmark()
 	app.CancelVideoRuntimeInstall()
 	stopActiveProxy()
@@ -160,6 +158,7 @@ func (app *BridgeApp) GetState() bridgeViewState {
 		UpstreamStatus: bridgeUpstreamStatus(),
 		Connection:     connection,
 		Cloud:          app.cloudStateLocked(),
+		Update:         app.updateCoordinator().State(),
 	}
 }
 
@@ -281,6 +280,9 @@ func (app *BridgeApp) LogoutCloud() cloudViewState {
 }
 
 func (app *BridgeApp) Launch(connection, provider, selectedModel, baseURL, apiKey string) (string, error) {
+	if err := app.updateCoordinator().CheckLaunchAllowed(); err != nil {
+		return "", err
+	}
 	app.opMu.Lock()
 	defer app.opMu.Unlock()
 	// Any launch (re)writes the Codex model catalog, so a startup sync still in
@@ -328,6 +330,9 @@ func (app *BridgeApp) launchRouted(connection, provider, selectedModel, baseURL,
 }
 
 func (app *BridgeApp) launchWithCredentials(baseURL, apiKey string, models []string, selectedModel string, persistAPI bool) (string, error) {
+	if err := app.updateCoordinator().CheckLaunchAllowed(); err != nil {
+		return "", err
+	}
 	models = withSmartRouterModel(models)
 	selectedModel = strings.TrimSpace(selectedModel)
 	if !containsString(models, selectedModel) {
@@ -437,6 +442,9 @@ func (app *BridgeApp) launchWithCredentials(baseURL, apiKey string, models []str
 }
 
 func (app *BridgeApp) launchOfficial() (string, error) {
+	if err := app.updateCoordinator().CheckLaunchAllowed(); err != nil {
+		return "", err
+	}
 	stopActiveProxy()
 	if err := restoreNativeCodexConfig(); err != nil {
 		return "", err
@@ -493,22 +501,50 @@ func (app *BridgeApp) launchOfficial() (string, error) {
 	return message, nil
 }
 
+func (app *BridgeApp) updateCoordinator() *updateCoordinator {
+	app.mu.Lock()
+	defer app.mu.Unlock()
+	if app.updater == nil {
+		app.updater = newUpdateCoordinator(appVersion, fetchBridgeUpdateManifest, app.emitUpdateState, diagnosticLog)
+	}
+	return app.updater
+}
+
+func (app *BridgeApp) emitUpdateState(st updateViewState) {
+	ctx := app.context()
+	if ctx != nil {
+		wailsruntime.EventsEmit(ctx, "bridge:update-state", st)
+	}
+}
+
 func (app *BridgeApp) CheckUpdates() (updateViewState, error) {
-	manifest, err := fetchBridgeUpdateManifest()
-	if err != nil {
-		return updateViewState{}, err
+	return app.updateCoordinator().CheckOnce()
+}
+
+func (app *BridgeApp) TriggerResumeUpdateCheck() bool {
+	return app.updateCoordinator().TriggerResumeCheck(autoUpdateResumeMinGap)
+}
+
+func (app *BridgeApp) OpenExternalURL(rawURL string) error {
+	rawURL = strings.TrimSpace(rawURL)
+	if !isHTTPSURL(rawURL) {
+		return errors.New("仅允许打开 https 链接")
 	}
-	if len(manifest.Notes) > 700 {
-		manifest.Notes = manifest.Notes[:700] + "…"
+	ctx := app.context()
+	if ctx == nil {
+		return errors.New("客户端尚未就绪")
 	}
-	return updateViewState{
-		Current: appVersion, Latest: manifest.Version,
-		Available: compareVersions(manifest.Version, appVersion) > 0,
-		Notes:     manifest.Notes,
-	}, nil
+	wailsruntime.BrowserOpenURL(ctx, rawURL)
+	return nil
 }
 
 func (app *BridgeApp) InstallUpdate() (string, error) {
+	coord := app.updateCoordinator()
+	if !coord.BeginInstall() {
+		return "更新正在进行中。", nil
+	}
+	defer coord.EndInstall()
+
 	app.opMu.Lock()
 	defer app.opMu.Unlock()
 	app.emitUpdate("checking", 0, "正在检查更新…")
@@ -517,7 +553,8 @@ func (app *BridgeApp) InstallUpdate() (string, error) {
 		app.emitUpdate("error", 0, "检查更新失败："+err.Error())
 		return "", err
 	}
-	if compareVersions(manifest.Version, appVersion) <= 0 {
+	decision := evaluateUpdateDecision(appVersion, manifest)
+	if !decision.Available {
 		app.emitUpdate("idle", 0, "当前已是最新版。")
 		return "当前已是最新版。", nil
 	}

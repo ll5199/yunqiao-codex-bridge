@@ -17,7 +17,7 @@ import (
 const (
 	defaultBaseURL = "https://api.velyn65.com/v1"
 	providerID     = "yunqiao_bridge"
-	appVersion     = "1.7.2"
+	appVersion     = "1.7.3"
 )
 
 type appConfig struct {
@@ -171,9 +171,17 @@ func containsString(items []string, target string) bool {
 	return false
 }
 
+func trimVersionPrefix(version string) string {
+	trimmed := strings.TrimSpace(version)
+	if len(trimmed) > 0 && (trimmed[0] == 'v' || trimmed[0] == 'V') {
+		return strings.TrimSpace(trimmed[1:])
+	}
+	return trimmed
+}
+
 func compareVersions(left, right string) int {
-	leftParts := strings.Split(strings.TrimPrefix(strings.TrimSpace(left), "v"), ".")
-	rightParts := strings.Split(strings.TrimPrefix(strings.TrimSpace(right), "v"), ".")
+	leftParts := strings.Split(trimVersionPrefix(left), ".")
+	rightParts := strings.Split(trimVersionPrefix(right), ".")
 	length := len(leftParts)
 	if len(rightParts) > length {
 		length = len(rightParts)
