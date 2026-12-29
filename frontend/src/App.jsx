@@ -488,7 +488,7 @@ export function App() {
   const [cloud, setCloud] = useState(emptyCloud);
   const [provider, setProvider] = useState("");
   const [runtimeState, setRuntimeState] = useState({ running: false, proxyRunning: false });
-  const [version, setVersion] = useState("1.7.3");
+  const [version, setVersion] = useState("1.7.4");
   const [update, setUpdate] = useState(idleUpdate);
   const [updateInfo, setUpdateInfo] = useState(emptyUpdateInfo);
   const [bannerDismissed, setBannerDismissed] = useState(false);
@@ -573,7 +573,7 @@ export function App() {
         setApiModels(found);
         setModel(found.includes(autoModel) ? autoModel : state.selectedModel || autoModel);
       }
-      setVersion(state.version || "1.7.3");
+      setVersion(state.version || "1.7.4");
       if (state.update) applyUpdateState(state.update);
       app.GetVideoRuntimeStatus?.().then((st) => { if (st) setVideoRuntime(st); }).catch(() => {});
       setStatus(state.status || "准备就绪");

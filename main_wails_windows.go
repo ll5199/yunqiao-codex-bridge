@@ -40,6 +40,7 @@ type BridgeApp struct {
 	benchCancel  context.CancelFunc
 	benchActive  bool
 	videoRuntime *videoRuntimeManager
+	updaterMu    sync.Mutex // guards updater; separate from mu because GetState holds mu
 	updater      *updateCoordinator
 }
 
@@ -501,9 +502,11 @@ func (app *BridgeApp) launchOfficial() (string, error) {
 	return message, nil
 }
 
+// updateCoordinator lazily creates the coordinator. It must not use app.mu:
+// GetState calls it while holding app.mu, and sync.Mutex is not reentrant.
 func (app *BridgeApp) updateCoordinator() *updateCoordinator {
-	app.mu.Lock()
-	defer app.mu.Unlock()
+	app.updaterMu.Lock()
+	defer app.updaterMu.Unlock()
 	if app.updater == nil {
 		app.updater = newUpdateCoordinator(appVersion, fetchBridgeUpdateManifest, app.emitUpdateState, diagnosticLog)
 	}
