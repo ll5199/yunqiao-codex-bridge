@@ -46,9 +46,9 @@ func adaptResponsesRequestWithRouter(request *http.Request, path string, logger 
 		}
 		decision = memory.resolve(stringValue(input["prompt_cache_key"]), decision)
 		input["model"] = decision.Model
-		if decision.Effort != "" {
-			input["reasoning"] = map[string]any{"effort": decision.Effort}
-			request.Header.Set("X-Yunqiao-Reasoning-Effort", decision.Effort)
+		effectiveEffort := applyDefaultReasoningEffort(input, decision.Effort)
+		if effectiveEffort != "" {
+			request.Header.Set("X-Yunqiao-Reasoning-Effort", effectiveEffort)
 		}
 		encoded, marshalErr := json.Marshal(input)
 		if marshalErr != nil {
@@ -58,7 +58,7 @@ func adaptResponsesRequestWithRouter(request *http.Request, path string, logger 
 		model = decision.Model
 		if logger != nil {
 			logger("router.selected", fmt.Sprintf("model=%s effort=%s reason=%s text_chars=%d files=%d",
-				safeLogID(model), decision.Effort, decision.Reason, decision.TextChars, decision.FileCount))
+				safeLogID(model), effectiveEffort, decision.Reason, decision.TextChars, decision.FileCount))
 		}
 	}
 	request.Header.Set("X-Yunqiao-Model", model)
@@ -456,4 +456,26 @@ func syntheticResponsesSSE(model, text string) []byte {
 func stringValue(value any) string {
 	text, _ := value.(string)
 	return text
+}
+
+// applyDefaultReasoningEffort preserves any explicit reasoning.effort (and other
+// reasoning sub-fields such as summary) sent by Codex, applying fallbackEffort only
+// when the request does not already specify an effort.
+func applyDefaultReasoningEffort(input map[string]any, fallbackEffort string) string {
+	if existing, ok := input["reasoning"].(map[string]any); ok {
+		if effort := strings.TrimSpace(stringValue(existing["effort"])); effort != "" {
+			return effort
+		}
+		if fallback := strings.TrimSpace(fallbackEffort); fallback != "" {
+			existing["effort"] = fallback
+			return fallback
+		}
+		return ""
+	}
+	fallback := strings.TrimSpace(fallbackEffort)
+	if fallback == "" {
+		return ""
+	}
+	input["reasoning"] = map[string]any{"effort": fallback}
+	return fallback
 }

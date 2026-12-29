@@ -159,9 +159,7 @@ func smartRouteFallbackRequest(request *http.Request, model string, effort strin
 		return nil, err
 	}
 	input["model"] = model
-	if effort != "" {
-		input["reasoning"] = map[string]any{"effort": effort}
-	}
+	effectiveEffort := applyDefaultReasoningEffort(input, effort)
 	encoded, err := json.Marshal(input)
 	if err != nil {
 		return nil, err
@@ -178,7 +176,11 @@ func smartRouteFallbackRequest(request *http.Request, model string, effort strin
 	if strings.Contains(strings.ToLower(model), "grok") {
 		retry.Header.Set("X-Yunqiao-Family", "grok")
 	}
-	retry.Header.Set("X-Yunqiao-Reasoning-Effort", effort)
+	if effectiveEffort != "" {
+		retry.Header.Set("X-Yunqiao-Reasoning-Effort", effectiveEffort)
+	} else {
+		retry.Header.Del("X-Yunqiao-Reasoning-Effort")
+	}
 	retry.Header.Del("Content-Length")
 	return retry, nil
 }

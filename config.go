@@ -17,7 +17,7 @@ import (
 const (
 	defaultBaseURL = "https://api.velyn65.com/v1"
 	providerID     = "yunqiao_bridge"
-	appVersion     = "1.7.1"
+	appVersion     = "1.7.2"
 )
 
 type appConfig struct {
